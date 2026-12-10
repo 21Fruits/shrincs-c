@@ -1,0 +1,259 @@
+/* Line-based test driver for the SHRINCS C implementation (used by test/test_shrincs.py).
+ * One command per line on stdin, hex arguments, "-" for an empty or absent value:
+ *   sha256 <data>                                   -> digest
+ *   keygen <seed48> <structure2>                    -> seckey pubkey
+ *   sign <seckey> <msg> <ctx> <opt_rand|-> <ctr|->  -> signature
+ *   verify <pubkey> <msg> <ctx> <sig>               -> 1 or 0
+ *   cost <seckey> <ctr|->                           -> compressions for one sign of "cost" and one verify
+ *   signc <seckey> <msg> <ctx> <opt_rand|-> <ctr|-> -> signature, signed with a freshly built node cache
+ *   cachecheck <seckey> <flip>                      -> "1 0": cache valid, and invalid after flipping byte flip%len
+ *   costc <seckey> <ctr>                            -> compressions: build cache, sign with it, verify
+ *   signnull <seckey> <ctr|->                       -> signature of the empty message with an empty ctx, both passed
+ *                                                      as NULL pointers, and the verify result (also with NULL)
+ *   signc0 <seckey> <ctr>                           -> signs with a cache pointer that is not NULL but has length 0;
+ *                                                      the library must refuse: "ERR -4"
+ *   signt <seckey> <msg> <ctx> <opt_rand|-> <ctr|-> -> signature, signed with a freshly built and checked top tree
+ *                                                      cache (it matters on the stateless path only)
+ *   topcheck <seckey> <flip>                        -> "1 0": top tree cache valid, invalid after one flipped byte
+ *   topbad <seckey> <x>                             -> stateless sign with a top tree cache whose every byte is xored
+ *                                                      with x: check result, verify result, and 1 if all bytes
+ *                                                      before the top layer's path equal the signature without cache
+ *   costt <seckey>                                  -> compressions: build the top tree cache, stateless sign with it,
+ *                                                      verify
+ * Errors print "ERR <code>".
+ * Copyright (c) 2026 21 Fruits. MIT License.
+ */
+#include "sha256.h"
+#include "shrincs.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MAXLINE (64 * 1024)
+
+static int hexval(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Parses hex into out (cap bytes). Returns length, or -1 on error. "-" is empty. */
+static long unhex(uint8_t *out, size_t cap, const char *s)
+{
+    size_t n = strlen(s);
+    if (strcmp(s, "-") == 0) return 0;
+    if (n % 2 || n / 2 > cap) return -1;
+    for (size_t i = 0; i < n / 2; i++) {
+        int h = hexval(s[2 * i]), l = hexval(s[2 * i + 1]);
+        if (h < 0 || l < 0) return -1;
+        out[i] = (uint8_t)(h << 4 | l);
+    }
+    return (long)(n / 2);
+}
+
+static void puthex(const uint8_t *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++) printf("%02x", p[i]);
+}
+
+static char line[MAXLINE];
+static uint8_t a[MAXLINE / 2], b[MAXLINE / 2], c[MAXLINE / 2], d[MAXLINE / 2], sig[SHRINCS_SIG_BYTES_MAX];
+static uint8_t top[SHRINCS_TOP_CACHE_BYTES];
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    while (fgets(line, sizeof line, stdin)) {
+        char *tok[6] = {0};
+        int nt = 0;
+        for (char *t = strtok(line, " \t\r\n"); t && nt < 6; t = strtok(NULL, " \t\r\n")) tok[nt++] = t;
+        if (nt == 0) continue;
+
+        if (!strcmp(tok[0], "sha256") && nt == 2) {
+            long n = unhex(a, sizeof a, tok[1]);
+            uint8_t h[32];
+            if (n < 0) { puts("ERR arg"); continue; }
+            shr_sha256(h, a, (size_t)n);
+            puthex(h, 32); putchar('\n');
+        } else if (!strcmp(tok[0], "keygen") && nt == 3) {
+            uint8_t sk[SHRINCS_SECKEY_BYTES], pk[SHRINCS_PUBKEY_BYTES];
+            if (unhex(a, sizeof a, tok[1]) != 48 || unhex(b, sizeof b, tok[2]) != 2) { puts("ERR arg"); continue; }
+            int r = shrincs_keygen(sk, pk, a, b);
+            if (r) { printf("ERR %d\n", r); continue; }
+            puthex(sk, sizeof sk); putchar(' '); puthex(pk, sizeof pk); putchar('\n');
+        } else if (!strcmp(tok[0], "sign") && nt == 6) {
+            long nm, nc, nr;
+            size_t sl = 0;
+            uint64_t ctr = 0;
+            int have_ctr = strcmp(tok[5], "-") != 0;
+            if (have_ctr) ctr = strtoull(tok[5], NULL, 10);
+            if (unhex(a, sizeof a, tok[1]) != SHRINCS_SECKEY_BYTES || (nm = unhex(b, sizeof b, tok[2])) < 0 ||
+                (nc = unhex(c, sizeof c, tok[3])) < 0 || (nr = unhex(d, sizeof d, tok[4])) < 0 ||
+                (nr != 0 && nr != 16)) { puts("ERR arg"); continue; }
+            int r = shrincs_sign(sig, &sl, b, (size_t)nm, c, (size_t)nc, a, have_ctr ? &ctr : NULL, nr ? d : NULL);
+            if (r) { printf("ERR %d\n", r); continue; }
+            puthex(sig, sl); putchar('\n');
+        } else if (!strcmp(tok[0], "signc") && nt == 6) {
+            long nm, nc, nr;
+            size_t sl = 0, cl;
+            uint64_t ctr = 0;
+            int have_ctr = strcmp(tok[5], "-") != 0;
+            if (have_ctr) ctr = strtoull(tok[5], NULL, 10);
+            if (unhex(a, sizeof a, tok[1]) != SHRINCS_SECKEY_BYTES || (nm = unhex(b, sizeof b, tok[2])) < 0 ||
+                (nc = unhex(c, sizeof c, tok[3])) < 0 || (nr = unhex(d, sizeof d, tok[4])) < 0 ||
+                (nr != 0 && nr != 16)) { puts("ERR arg"); continue; }
+            cl = shrincs_cache_bytes(a + 64);
+            uint8_t *cache = malloc(cl ? cl : 1), pk[SHRINCS_PUBKEY_BYTES];
+            int r = cache ? shrincs_cache_build(cache, cl, a) : -9;
+            shrincs_pubkey_from_seckey(pk, a);
+            if (!r && !shrincs_cache_check(cache, cl, a + 64, pk)) r = -8;
+            if (!r) r = shrincs_sign_cached(sig, &sl, b, (size_t)nm, c, (size_t)nc, a, have_ctr ? &ctr : NULL,
+                                            nr ? d : NULL, cache, cl);
+            free(cache);
+            if (r) { printf("ERR %d\n", r); continue; }
+            puthex(sig, sl); putchar('\n');
+        } else if (!strcmp(tok[0], "cachecheck") && nt == 3) {
+            uint8_t pk[SHRINCS_PUBKEY_BYTES];
+            if (unhex(a, sizeof a, tok[1]) != SHRINCS_SECKEY_BYTES) { puts("ERR arg"); continue; }
+            size_t cl = shrincs_cache_bytes(a + 64);
+            uint8_t *cache = malloc(cl ? cl : 1);
+            if (!cache || shrincs_cache_build(cache, cl, a)) { puts("ERR build"); free(cache); continue; }
+            shrincs_pubkey_from_seckey(pk, a);
+            int ok1 = shrincs_cache_check(cache, cl, a + 64, pk);
+            cache[strtoull(tok[2], NULL, 10) % cl] ^= 0x01;
+            int ok2 = shrincs_cache_check(cache, cl, a + 64, pk);
+            free(cache);
+            printf("%d %d\n", ok1, ok2);
+        } else if (!strcmp(tok[0], "costc") && nt == 3) {
+            uint8_t pk[SHRINCS_PUBKEY_BYTES];
+            static const uint8_t msg[] = "cost";
+            size_t sl = 0;
+            uint64_t ctr = strtoull(tok[2], NULL, 10), c0, c1, c2, c3;
+            if (unhex(a, sizeof a, tok[1]) != SHRINCS_SECKEY_BYTES) { puts("ERR arg"); continue; }
+            size_t cl = shrincs_cache_bytes(a + 64);
+            uint8_t *cache = malloc(cl ? cl : 1);
+            shrincs_pubkey_from_seckey(pk, a);
+            c0 = shr_sha256_compressions;
+            int r = cache ? shrincs_cache_build(cache, cl, a) : -9;
+            c1 = shr_sha256_compressions;
+            if (!r) r = shrincs_sign_cached(sig, &sl, msg, 4, NULL, 0, a, &ctr, NULL, cache, cl);
+            c2 = shr_sha256_compressions;
+            int ok = !r && shrincs_verify(msg, 4, sig, sl, NULL, 0, pk);
+            c3 = shr_sha256_compressions;
+            free(cache);
+            if (r || !ok) { printf("ERR %d %d\n", r, ok); continue; }
+            printf("%zu %zu %llu %llu %llu\n", cl, sl, (unsigned long long)(c1 - c0), (unsigned long long)(c2 - c1),
+                   (unsigned long long)(c3 - c2));
+        } else if (!strcmp(tok[0], "signnull") && nt == 3) {
+            uint8_t pk[SHRINCS_PUBKEY_BYTES];
+            size_t sl = 0;
+            uint64_t ctr = 0;
+            int have_ctr = strcmp(tok[2], "-") != 0;
+            if (have_ctr) ctr = strtoull(tok[2], NULL, 10);
+            if (unhex(a, sizeof a, tok[1]) != SHRINCS_SECKEY_BYTES) { puts("ERR arg"); continue; }
+            shrincs_pubkey_from_seckey(pk, a);
+            int r = shrincs_sign(sig, &sl, NULL, 0, NULL, 0, a, have_ctr ? &ctr : NULL, NULL);
+            if (r) { printf("ERR %d\n", r); continue; }
+            puthex(sig, sl);
+            printf(" %d\n", shrincs_verify(NULL, 0, sig, sl, NULL, 0, pk));
+        } else if (!strcmp(tok[0], "signc0") && nt == 3) {
+            static const uint8_t msg[] = "zero";
+            size_t sl = 0;
+            uint64_t ctr = strtoull(tok[2], NULL, 10);
+            if (unhex(a, sizeof a, tok[1]) != SHRINCS_SECKEY_BYTES) { puts("ERR arg"); continue; }
+            uint8_t *cache = malloc(1);              /* a valid pointer, but no cache behind it */
+            int r = cache ? shrincs_sign_cached(sig, &sl, msg, 4, NULL, 0, a, &ctr, NULL, cache, 0) : -9;
+            free(cache);
+            if (r) printf("ERR %d\n", r); else puts("signed");
+        } else if (!strcmp(tok[0], "signt") && nt == 6) {
+            uint8_t pk[SHRINCS_PUBKEY_BYTES];
+            long nm, nc, nr;
+            size_t sl = 0;
+            uint64_t ctr = 0;
+            int have_ctr = strcmp(tok[5], "-") != 0;
+            if (have_ctr) ctr = strtoull(tok[5], NULL, 10);
+            if (unhex(a, sizeof a, tok[1]) != SHRINCS_SECKEY_BYTES || (nm = unhex(b, sizeof b, tok[2])) < 0 ||
+                (nc = unhex(c, sizeof c, tok[3])) < 0 || (nr = unhex(d, sizeof d, tok[4])) < 0 ||
+                (nr != 0 && nr != 16)) { puts("ERR arg"); continue; }
+            shrincs_pubkey_from_seckey(pk, a);
+            int r = shrincs_top_cache_build(top, a);
+            if (!r && !shrincs_top_cache_check(top, pk)) r = -8;
+            if (!r) r = shrincs_sign_caches(sig, &sl, b, (size_t)nm, c, (size_t)nc, a, have_ctr ? &ctr : NULL,
+                                            nr ? d : NULL, NULL, 0, top);
+            if (r) { printf("ERR %d\n", r); continue; }
+            puthex(sig, sl); putchar('\n');
+        } else if (!strcmp(tok[0], "topcheck") && nt == 3) {
+            uint8_t pk[SHRINCS_PUBKEY_BYTES];
+            if (unhex(a, sizeof a, tok[1]) != SHRINCS_SECKEY_BYTES) { puts("ERR arg"); continue; }
+            if (shrincs_top_cache_build(top, a)) { puts("ERR build"); continue; }
+            shrincs_pubkey_from_seckey(pk, a);
+            int ok1 = shrincs_top_cache_check(top, pk);
+            top[strtoull(tok[2], NULL, 10) % sizeof top] ^= 0x01;
+            int ok2 = shrincs_top_cache_check(top, pk);
+            printf("%d %d\n", ok1, ok2);
+        } else if (!strcmp(tok[0], "topbad") && nt == 3) {
+            static uint8_t ref[SHRINCS_SIG_BYTES_MAX];
+            static const uint8_t msg[] = "bad";
+            uint8_t pk[SHRINCS_PUBKEY_BYTES], x = (uint8_t)strtoul(tok[2], NULL, 10);
+            size_t sl = 0, rl = 0, path = 9 * 16;        /* the top layer's authentication path ends the signature */
+            if (unhex(a, sizeof a, tok[1]) != SHRINCS_SECKEY_BYTES) { puts("ERR arg"); continue; }
+            shrincs_pubkey_from_seckey(pk, a);
+            if (shrincs_top_cache_build(top, a) || shrincs_sign(ref, &rl, msg, 3, NULL, 0, a, NULL, NULL)) {
+                puts("ERR build"); continue;
+            }
+            for (size_t i = 0; i < sizeof top; i++) top[i] ^= x;
+            int chk = shrincs_top_cache_check(top, pk);
+            int r = shrincs_sign_caches(sig, &sl, msg, 3, NULL, 0, a, NULL, NULL, NULL, 0, top);
+            if (r) { printf("ERR %d\n", r); continue; }
+            printf("%d %d %d\n", chk, shrincs_verify(msg, 3, sig, sl, NULL, 0, pk),
+                   sl == rl && !memcmp(sig, ref, sl - path));
+        } else if (!strcmp(tok[0], "costt") && nt == 2) {
+            uint8_t pk[SHRINCS_PUBKEY_BYTES];
+            static const uint8_t msg[] = "cost";
+            size_t sl = 0;
+            uint64_t c0, c1, c2, c3;
+            if (unhex(a, sizeof a, tok[1]) != SHRINCS_SECKEY_BYTES) { puts("ERR arg"); continue; }
+            shrincs_pubkey_from_seckey(pk, a);
+            c0 = shr_sha256_compressions;
+            int r = shrincs_top_cache_build(top, a);
+            c1 = shr_sha256_compressions;
+            if (!r) r = shrincs_sign_caches(sig, &sl, msg, 4, NULL, 0, a, NULL, NULL, NULL, 0, top);
+            c2 = shr_sha256_compressions;
+            int ok = !r && shrincs_verify(msg, 4, sig, sl, NULL, 0, pk);
+            c3 = shr_sha256_compressions;
+            if (r || !ok) { printf("ERR %d %d\n", r, ok); continue; }
+            printf("%zu %llu %llu %llu\n", sl, (unsigned long long)(c1 - c0), (unsigned long long)(c2 - c1),
+                   (unsigned long long)(c3 - c2));
+        } else if (!strcmp(tok[0], "verify") && nt == 5) {
+            long nm, nc, ns;
+            if (unhex(a, sizeof a, tok[1]) != SHRINCS_PUBKEY_BYTES || (nm = unhex(b, sizeof b, tok[2])) < 0 ||
+                (nc = unhex(c, sizeof c, tok[3])) < 0 || (ns = unhex(d, sizeof d, tok[4])) < 0) {
+                puts("ERR arg"); continue;
+            }
+            printf("%d\n", shrincs_verify(b, (size_t)nm, d, (size_t)ns, c, (size_t)nc, a));
+        } else if (!strcmp(tok[0], "cost") && nt == 3) {
+            uint8_t pk[SHRINCS_PUBKEY_BYTES];
+            static const uint8_t msg[] = "cost";
+            size_t sl = 0;
+            uint64_t ctr = 0, c0, c1, c2;
+            int have_ctr = strcmp(tok[2], "-") != 0;
+            if (have_ctr) ctr = strtoull(tok[2], NULL, 10);
+            if (unhex(a, sizeof a, tok[1]) != SHRINCS_SECKEY_BYTES) { puts("ERR arg"); continue; }
+            shrincs_pubkey_from_seckey(pk, a);
+            c0 = shr_sha256_compressions;
+            int r = shrincs_sign(sig, &sl, msg, 4, NULL, 0, a, have_ctr ? &ctr : NULL, NULL);
+            c1 = shr_sha256_compressions;
+            int ok = shrincs_verify(msg, 4, sig, sl, NULL, 0, pk);
+            c2 = shr_sha256_compressions;
+            if (r || !ok) { printf("ERR %d %d\n", r, ok); continue; }
+            printf("%zu %llu %llu\n", sl, (unsigned long long)(c1 - c0), (unsigned long long)(c2 - c1));
+        } else {
+            puts("ERR cmd");
+        }
+        fflush(stdout);
+    }
+    return 0;
+}

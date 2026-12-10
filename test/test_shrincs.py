@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Tests the SHRINCS C implementation (src/) against values that do not come from it:
+
+1. SHA-256: FIPS 180-4 examples and Python's hashlib on every length 0..300 plus a few long inputs.
+2. The authors' test vectors (test/vectors/authors/keygen.csv, signatures_valid.csv), regenerated from their
+   reference at commit f6ec72b; the SHA-256 of each file must equal the fingerprint they committed.
+3. Extra vectors from the same reference (test/vectors/extra.json, test/gen_extra_vectors.py).
+4. Rejection: every valid signature, changed in one byte, shortened, lengthened, or checked against another message,
+   ctx or key, must fail.
+   Stateless signatures must also be the same bytes with the top tree cache; that cache with one changed byte is
+   rejected by its check.
+5. Rejections that isolate single checks of the verifier: signatures from the reference whose WOTS+C index set
+   does not have the constant sum (test/vectors/sumcheck.json, test/gen_sum_vectors.py), and a ctx of 256 bytes
+   (built so that, without the length check, it would hash exactly like a valid signature with an empty ctx).
+6. Calling conventions: an empty message and an empty ctx passed as NULL pointers give the same signature as empty
+   buffers; a cache pointer with length 0 is refused, also for structures that have no node cache; the cost
+   commands of the test driver run (they pass a NULL ctx).
+
+    python3 -I test/test_shrincs.py build/shrincs_cli
+Copyright (c) 2026 21 Fruits. MIT License.
+"""
+import csv
+import hashlib
+import json
+import os
+import random
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VEC = os.path.join(ROOT, "test", "vectors")
+FINGERPRINTS = {  # test_vectors/*.csv.fp in github.com/SHRINCS/shrincs-bip at commit f6ec72b
+    "keygen.csv": "bb95274a3fdcca72c7743fe0f4336827e62bab92f8a048320edacfc0548f672a",
+    "signatures_valid.csv": "d63891b6bbc7076b8e7b2b7e8c8e6a8ed346d45f1b2f77c2d37f49a9e21c364a",
+}
+
+passed = 0
+failed = 0
+
+
+def check(cond, what):
+    global passed, failed
+    if cond:
+        passed += 1
+    else:
+        failed += 1
+        print("FAIL:", what)
+
+
+class Cli:
+    def __init__(self, path):
+        self.p = subprocess.Popen([path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+
+    def run(self, *args):
+        self.p.stdin.write(" ".join(a if a != "" else "-" for a in args) + "\n")
+        self.p.stdin.flush()
+        return self.p.stdout.readline().strip()
+
+    def verify(self, pk, msg, ctx, sig):
+        return self.run("verify", pk, msg, ctx, sig) == "1"
+
+
+def h(b):
+    return b.hex()
+
+
+def test_sha256(cli):
+    nist = [(b"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+            (b"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+            (b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")]
+    for m, d in nist:
+        check(cli.run("sha256", h(m)) == d, "sha256 FIPS 180-4 %r" % m[:8])
+    rnd = random.Random(21)
+    for n in list(range(0, 301)) + [1000, 4095, 4096, 20000]:
+        m = bytes(rnd.getrandbits(8) for _ in range(n))
+        check(cli.run("sha256", h(m)) == hashlib.sha256(m).hexdigest(), "sha256 len %d" % n)
+
+
+def read_csv(name):
+    path = os.path.join(VEC, "authors", name)
+    with open(path, "rb") as f:
+        check(hashlib.sha256(f.read()).hexdigest() == FINGERPRINTS[name], "fingerprint " + name)
+    with open(path, encoding="utf-8", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def rejections(cli, pk, msg, ctx, sig, other_pk, label):
+    """Every manipulation must fail. Byte positions: indicator, R, index, counter, chains, path, last."""
+    s = bytes.fromhex(sig)
+    positions = sorted({0, 1, 17, 18, 20, 100, len(s) // 2, len(s) - 17, len(s) - 1})
+    for p in positions:
+        t = bytearray(s)
+        t[p] ^= 0x01
+        check(not cli.verify(pk, msg, ctx, h(t)), "%s: flipped byte %d accepted" % (label, p))
+    check(not cli.verify(pk, msg, ctx, h(s[:-1])), label + ": truncated accepted")
+    check(not cli.verify(pk, msg, ctx, h(s + b"\x00")), label + ": extended accepted")
+    check(not cli.verify(pk, msg + "00", ctx, sig), label + ": other message accepted")
+    check(not cli.verify(pk, msg, ctx + "00" if len(ctx) < 510 else ctx[:-2], sig), label + ": other ctx accepted")
+    check(not cli.verify(other_pk, msg, ctx, sig), label + ": other key accepted")
+    check(not cli.verify(pk, msg, ctx, ""), label + ": empty signature accepted")
+
+
+def test_authors(cli):
+    pubkeys = []
+    for row in read_csv("keygen.csv"):
+        out = cli.run("keygen", row["seed"], row["structure"]).split()
+        check(out == [row["seckey"], row["pubkey"]], "keygen structure %s" % row["structure"])
+        pubkeys.append(row["pubkey"])
+    for i, row in enumerate(read_csv("signatures_valid.csv"), 1):
+        other_pk = next(p for p in pubkeys if p != row["pubkey"])
+        ctr = row["state_ctr"] if row["state_ctr"] != "" else "-"
+        sig = cli.run("sign", row["seckey"], row["message"], row["ctx"], row["opt_rand"], ctr)
+        check(sig == row["signature"], "authors' signature %d (ctr %s)" % (i, ctr))
+        sigc = cli.run("signc", row["seckey"], row["message"], row["ctx"], row["opt_rand"], ctr)
+        check(sigc == row["signature"], "authors' signature %d with node cache (ctr %s)" % (i, ctr))
+        if row["signature"].startswith("ff"):          # stateless: the same bytes with the top tree cache
+            sigt = cli.run("signt", row["seckey"], row["message"], row["ctx"], row["opt_rand"], ctr)
+            check(sigt == row["signature"], "authors' signature %d with top tree cache (ctr %s)" % (i, ctr))
+        check(cli.verify(row["pubkey"], row["message"], row["ctx"], row["signature"]), "authors' verify %d" % i)
+        rejections(cli, row["pubkey"], row["message"], row["ctx"], row["signature"], other_pk, "authors' %d" % i)
+
+
+def test_extra(cli):
+    with open(os.path.join(VEC, "extra.json"), encoding="utf-8") as f:
+        data = json.load(f)
+    keys = {}
+    for k in data["keys"]:
+        out = cli.run("keygen", k["seed"], k["structure"]).split()
+        check(out == [k["seckey"], k["pubkey"]], "extra keygen " + k["label"])
+        keys[k["label"]] = k
+    for s in data["signatures"]:
+        k = keys[s["key"]]
+        ctr = "-" if s["state_ctr"] is None else str(s["state_ctr"])
+        label = "extra %s ctr %s" % (s["key"], ctr)
+        sig = cli.run("sign", k["seckey"], s["message"], s["ctx"], s["opt_rand"] or "", ctr)
+        check(sig == s["signature"], label)
+        if bytes.fromhex(k["structure"])[1] > 0:     # depth 0 has no node cache
+            sigc = cli.run("signc", k["seckey"], s["message"], s["ctx"], s["opt_rand"] or "", ctr)
+            check(sigc == s["signature"], label + " with node cache")
+        if s["signature"].startswith("ff"):
+            sigt = cli.run("signt", k["seckey"], s["message"], s["ctx"], s["opt_rand"] or "", ctr)
+            check(sigt == s["signature"], label + " with top tree cache")
+        check(cli.verify(k["pubkey"], s["message"], s["ctx"], s["signature"]), label + " verify")
+        other = keys["extra-b3" if s["key"] != "extra-b3" else "extra-u3"]["pubkey"]
+        rejections(cli, k["pubkey"], s["message"], s["ctx"], s["signature"], other, label)
+    # Node cache: valid as built, rejected after any one changed byte.
+    for lbl, k in keys.items():
+        if bytes.fromhex(k["structure"])[1] == 0:
+            continue
+        for flip in (0, 15, 16, 31, 100003):
+            check(cli.run("cachecheck", k["seckey"], str(flip)) == "1 0", "node cache check %s flip %d" % (lbl, flip))
+    # Top tree cache: valid as built, rejected after any one changed byte (leaves, inner nodes, last byte).
+    for lbl in ("extra-u3", "extra-b3"):
+        for flip in (0, 15, 16, 8175, 8176, 16335, 16351):
+            check(cli.run("topcheck", keys[lbl]["seckey"], str(flip)) == "1 0",
+                  "top tree cache check %s flip %d" % (lbl, flip))
+    # A top tree cache with every node wrong: rejected by the check; the signature made with it is invalid, and it
+    # differs from the correct one only in the top layer's authentication path (the one-time keys signed the same).
+    check(cli.run("topbad", keys["extra-u3"]["seckey"], "0") == "1 1 1", "unchanged top tree cache")
+    for x in (1, 128, 255):
+        check(cli.run("topbad", keys["extra-u3"]["seckey"], str(x)) == "0 0 1", "wrong top tree cache, xor %d" % x)
+    # The top tree cache does not change a stateful signature.
+    first = next(s for s in data["signatures"] if not s["signature"].startswith("ff"))
+    check(cli.run("signt", keys[first["key"]]["seckey"], first["message"], first["ctx"], first["opt_rand"] or "",
+                  str(first["state_ctr"])) == first["signature"], "stateful signature with top tree cache")
+    # Structural rejections on the signer side.
+    sk = keys["extra-u3"]["seckey"]
+    check(cli.run("keygen", "00" * 48, "0200").startswith("ERR -1"), "unknown shape accepted")
+    check(cli.run("keygen", "00" * 48, "0141").startswith("ERR -1"), "balanced depth 65 accepted")
+    check(cli.run("sign", sk, "00", "00" * 256, "", "0").startswith("ERR"), "ctx of 256 bytes accepted")
+    # Verifier side of the ctx limit. The bound message is 0x00 || len(ctx) || ctx || root || message, and a length
+    # of 256 would be written as the byte 0. With X = root || Y (256 bytes) and M = Y || root || m, the pair
+    # (ctx X, message m) then hashes exactly like (empty ctx, message M). A valid signature on the latter must not
+    # verify on the former.
+    pk = keys["extra-u3"]["pubkey"]
+    root, y, m = pk[32:64], "ab" * 240, "cd" * 8      # stateful signatures bind sl_root (pubkey bytes 16..31)
+    x, big = root + y, y + root + m
+    sig = cli.run("sign", sk, big, "", "", "1")
+    check(cli.verify(pk, big, "", sig), "ctx 256: base signature valid")
+    check(not cli.verify(pk, m, x, sig), "ctx of 256 bytes accepted by the verifier")
+    return keys
+
+
+def test_sumcheck(cli):
+    with open(os.path.join(VEC, "sumcheck.json"), encoding="utf-8") as f:
+        data = json.load(f)
+    for s in data["signatures"]:
+        check(not cli.verify(s["pubkey"], s["message"], s["ctx"], s["signature"]),
+              "wrong WOTS+C sum accepted: %s ctr %s" % (s["key"], s["state_ctr"]))
+
+
+def test_calls(cli, keys):
+    sk = keys["extra-u3"]["seckey"]
+    # NULL pointers for an empty message and an empty ctx: same bytes as with empty buffers, and valid.
+    for ctr in ("1", "-"):
+        ref = cli.run("sign", sk, "", "", "", ctr)
+        check(not ref.startswith("ERR") and cli.run("signnull", sk, ctr) == ref + " 1",
+              "NULL message and ctx, ctr %s" % ctr)
+    # The cost commands pass a NULL ctx; the lengths must be those of a real signature.
+    siglen = len(cli.run("sign", sk, "00", "", "", "1")) // 2
+    out = cli.run("cost", sk, "1").split()
+    check(len(out) == 3 and out[0] == str(siglen), "cost command")
+    out = cli.run("costc", sk, "1").split()
+    check(len(out) == 5 and out[:2] == ["96", str(siglen)], "costc command")
+    # A cache pointer with length 0 must be refused. Balanced trees deeper than 16 and depth 0 have no node cache
+    # (size 0), so the length alone would match there; the key material of these secret keys is arbitrary.
+    for structure in ("0003", "0000", "0111", "0140"):
+        odd = sk[:128] + structure + sk[132:]
+        check(cli.run("signc0", odd, "0") == "ERR -4", "cache of length 0 accepted, structure " + structure)
+
+
+def main():
+    cli = Cli(sys.argv[1])
+    test_sha256(cli)
+    test_authors(cli)
+    keys = test_extra(cli)
+    test_calls(cli, keys)
+    test_sumcheck(cli)
+    print("RESULT: %d passed, %d failed" % (passed, failed))
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

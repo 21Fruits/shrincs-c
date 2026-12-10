@@ -1,0 +1,236 @@
+# shrincs-c
+
+An independent C implementation of **SHRINCS**, written from the specification and its executable reference. SHRINCS
+is the hash-based signature scheme proposed for a Bitcoin cryptography upgrade ([specification draft](https://github.com/SHRINCS/shrincs-bip), commit `f6ec72b`; discussion:
+[Design for a Bitcoin cryptography upgrade](https://delvingbitcoin.org/t/design-for-a-bitcoin-cryptography-upgrade/3338)).
+It covers key generation, stateful signing (WOTS+C / FXMSS), stateless signing (the SLH-DSA-style hypertree with the
+SHRINCS parameter set) and verification. SHA-256 is part of the code; there are no other dependencies.
+
+21 Fruits builds hardware and software for the Bitcoin ecosystem. We wrote this to learn what SHRINCS costs on a
+hardware signer and to contribute tests and data to its review.
+
+## Status and limits
+
+Please read this before using anything here.
+
+- **Research code, not reviewed.** It has not been audited. Do not use it to protect funds.
+- **It follows a draft.** The SHRINCS specification is a draft without a BIP number. A change upstream can change
+  every vector here; this repository is pinned to commit `f6ec72b`.
+- **What our tests show:** the code computes the same bytes as the authors' reference on every vector we have and on
+  every fuzzing input we compared.
+- **What they do not show:** that the scheme is secure, or that this code has no defects outside the tested cases.
+  We checked the tests by removing single checks from the verifier (mutation tests): the WOTS+C constant-sum check
+  and the ctx length check are now covered by dedicated vectors; removing the leaf-index range check or the
+  minimum/maximum signature length is still not noticed (without a hash collision neither changes a result; the
+  exact length check covers the rest).
+- **The library does not verify its own signatures** and does not check the integrity of the secret key. A signer
+  should verify every signature before releasing it (our firmware does); see also the authors' discussion of
+  fault-induced key changes.
+- **Constant time and side channels are not analysed.** Chain lengths depend on public values only. The SHA-256
+  implementation and the memory access patterns have not been evaluated; power analysis and fault injection are out
+  of scope here.
+- **Secrets are wiped on a best-effort basis.** `make test-residue` runs every operation on a stack of its own and
+  searches it afterwards for the key seeds and for the secret WOTS+C chain values of the leaf that signed. Since
+  2026-12-09 it finds none with gcc 13 and clang 18 on x86-64 at `-O0`, `-Og` and `-O2`; before that, chain values
+  of the leaf stayed behind. The test sees the stack only (not registers), only these compilers, and not the
+  secret values of the stateless part other than the two seeds.
+- **Not thread-safe.** The SHA-256 code keeps a global compression counter and a global pointer to the compression
+  function. Use the library from one thread at a time.
+- **Stack use depends on the compiler.** The library allocates nothing on the heap. On x86-64 the residue test
+  measured at most about 4 KB with gcc 13 and about 10 KB with clang 18 at `-Og` and `-O2` (clang inlines the tree
+  recursion). For the ESP32-P4 see the firmware results.
+- **No state management.** The library signs with the state counter it is given. Keeping that counter correct is the
+  caller's job, and the hardest part of using SHRINCS safely. See the section *State* and the authors'
+  [`docs/state.md`](https://github.com/SHRINCS/shrincs-bip/blob/f6ec72bce4835a4b881a759c464c34c1aeb6d7a8/docs/state.md).
+- **Where it was tested:** on x86-64 Linux, on the ESP32-P4 in Espressif's emulator, and on a Waveshare ESP32-P4-Pico
+  board (2026-12-10). Measurements, with their conditions, are in the section *Cost*.
+
+## Contents
+
+| Path | Content |
+|---|---|
+| `src/shrincs.c`, `src/shrincs.h` | SHRINCS: keygen, sign, verify, and two optional caches of public nodes (below) |
+| `src/sha256.c`, `src/sha256.h` | SHA-256 (FIPS 180-4); the compression function can be replaced by a hardware backend |
+| `tools/shrincs_cli.c` | line-based driver used by the tests |
+| `test/` | tests, vector generator, fuzzing corpus and differential scripts |
+| `test/vectors/` | the authors' vectors and extra vectors from their reference ([origin](test/vectors/README.md)) |
+| `fuzz/` | libFuzzer targets |
+| `firmware/esp32p4/` | test firmware for the ESP32-P4, on a board or in Espressif's emulator: measurements and a power-cut test of store-then-sign ([details](firmware/esp32p4/README.md)) |
+
+API (`src/shrincs.h`):
+
+```c
+int shrincs_keygen(uint8_t seckey[82], uint8_t pubkey[48], const uint8_t seed[48], const uint8_t structure[2]);
+int shrincs_sign(uint8_t *sig, size_t *siglen, const uint8_t *msg, size_t msglen, const uint8_t *ctx, size_t ctxlen,
+                 const uint8_t seckey[82], const uint64_t *state_ctr /* NULL: stateless */, const uint8_t opt_rand[16]);
+int shrincs_verify(const uint8_t *msg, size_t msglen, const uint8_t *sig, size_t siglen, const uint8_t *ctx,
+                   size_t ctxlen, const uint8_t pubkey[48]);
+
+/* optional node cache (see below) */
+size_t shrincs_cache_bytes(const uint8_t structure[2]);
+int shrincs_cache_build(uint8_t *cache, size_t cachelen, const uint8_t seckey[82]);
+int shrincs_cache_check(const uint8_t *cache, size_t cachelen, const uint8_t structure[2], const uint8_t pubkey[48]);
+int shrincs_sign_cached(/* as shrincs_sign */ ..., const uint8_t *cache, size_t cachelen);
+
+/* optional top tree cache for the stateless path (see below), 16352 bytes */
+int shrincs_top_cache_build(uint8_t cache[16352], const uint8_t seckey[82]);
+int shrincs_top_cache_check(const uint8_t cache[16352], const uint8_t pubkey[48]);
+int shrincs_sign_caches(/* as shrincs_sign_cached */ ..., const uint8_t top_cache[16352]);
+```
+
+Sizes: public key 48 bytes, secret key 82 bytes, stateful signature 548 to 4619 bytes, stateless signature 5777 bytes.
+The signature buffer must always hold 5777 bytes: a counter past the last leaf is not an error, the call then
+returns a stateless signature.
+
+## How to check it yourself
+
+On Linux with `gcc` and Python 3:
+
+```sh
+make test           # against the authors' vectors and the extra vectors
+make test-asan      # the same with AddressSanitizer and UBSan
+make test-generic   # the same with the one-block hash path switched off (see Cost)
+make test-residue   # search the stack for secrets after each call (gcc, and clang if installed)
+make fuzz           # libFuzzer targets, 10 minutes each (needs clang and OpenSSL headers)
+```
+
+What `make test` checks, with values that do not come from this code:
+1. **SHA-256:** the NIST example values and the empty string, and Python's `hashlib` for every length from 0 to 300
+   bytes and four longer inputs.
+2. **The authors' vectors**, unchanged. Their SHA-256 must equal the fingerprints in the upstream repository. Keygen
+   and signatures must match byte for byte.
+3. **Extra vectors** from the same upstream reference: depth 0, every leaf of the unbalanced depth-3 and balanced
+   depth-1 trees and four of eight leaves of a balanced depth-3 tree, counters past the last leaf, leaves at depth
+   64, 65 and 70 (8-byte index), message lengths at SHA-256 block borders, ctx lengths 0, 1, 3, 14, 17 and 255,
+   `opt_rand`.
+4. **Rejection:** every valid signature must fail after one changed byte (9 positions), when shortened, extended or
+   empty, and with another message, ctx or key.
+5. **Node cache:** the same signatures with the cache; a cache with one changed byte (5 positions per key) is
+   rejected by `shrincs_cache_check`. **Top tree cache:** every stateless signature of the vectors is the same
+   bytes with it; with one changed byte (7 positions, two keys) it is rejected by `shrincs_top_cache_check`.
+6. **Single checks of the verifier:** four signatures from a modified reference whose WOTS+C index set does not have
+   the constant sum (`test/gen_sum_vectors.py`; the reference accepts them only without its sum check), and a ctx
+   of 256 bytes built to hash like a valid signature with an empty ctx. Both must be rejected.
+7. **Calling conventions:** an empty message and an empty ctx passed as `NULL` give the same signature as empty
+   buffers, and a cache pointer with length 0 is refused, also for structures that have no node cache. Both were
+   defects we found in a review of our own code on 2026-12-09 (undefined behaviour, and a read outside the cache
+   buffer); the tests did not exercise either before.
+
+`.github/workflows/test.yml` is set up to run `make test`, `make test-asan`, `make test-generic` and a short fuzzing
+run on every push.
+
+Result on 2026-12-09: **898 of 898 checks passed**, with `-O2` and with AddressSanitizer/UBSan. The compiler ran with
+`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror`.
+
+**Fuzzing** (`fuzz/`): verification on arbitrary input, sign/verify round trips with eight tree shapes (each signature
+also compared with the cached path), SHA-256 against OpenSSL, and the node cache functions on arbitrary structures,
+lengths and contents (added on 2026-12-09, after the defect above). Our runs of the first three targets:
+- 2026-12-08, 30 minutes per target: 5.6 million verifications, 12 165 round trips and 49 million SHA-256 inputs;
+- 2026-12-08/09, overnight, at least 3.5 hours per target in parallel (the run stopped before the planned 8 hours;
+  counts are from the last log line): 37 million verifications, 72 581 round trips
+  (each also compared with the cached path) and 1.07 billion SHA-256 inputs.
+
+No findings. These are still modest runs; the round-trip target is slow under the sanitizers (about 5 runs per
+second), so it reached far fewer inputs than the others.
+
+The node cache target is new and has only short runs so far. Against the code before the fix it found the read
+outside the cache buffer within a minute (three runs: 5, 17 and 53 seconds). On the current code, 2026-12-09, two and
+a half minutes per target: 104 011 inputs for the cache target, no findings in any of the four.
+
+**Differential check against the reference:** `test/fuzz_differential.py` replays the fuzzing corpora against the
+authors' Python reference. Run their code in an environment of your choice; we used a separate one. Our run: the
+same answer on all 88 verification inputs, and all 107 round-trip signatures byte-identical. On the corpora of the
+overnight run: the same answer on all 42 verification inputs, and all 117 round-trip signatures byte-identical (one
+of them stateless; the reference needs about 10 seconds for each stateless signature).
+
+## Cost
+
+Counted in SHA-256 compressions, which do not depend on the machine:
+
+| Operation | Compressions |
+|---|---|
+| Keygen | ≈ 292 000 for the root of the stateless tree, plus ≈ 520 per leaf of the stateful tree |
+| Stateful sign, UXMSS depth 31, path recomputed | ≈ 16 500 |
+| Stateful sign, UXMSS depth 255, path recomputed | ≈ 133 000 |
+| Stateful sign, BXMSS depth 10, path recomputed | ≈ 534 000 |
+| Stateful sign with the node cache, any of these trees | ≈ 280 to 530 (depends on the grinding counter) |
+| Stateless sign | ≈ 1 707 500 |
+| Stateless sign with the top tree cache | ≈ 1 415 700 (17 % less); building the cache once: ≈ 292 400 |
+| Verify, stateful / stateless | ≈ 255 to 510 / ≈ 1 400 to 1 750 |
+
+The counts without cache agree with those in the specification (e.g. 16 510 and 1 707 229 on average). Times on the
+ESP32-P4 are in [firmware/esp32p4](firmware/esp32p4/README.md#results).
+
+Almost all of these compressions are short hashes: an address plus 16 or 32 bytes, hashed from the key's midstate.
+The code builds that one padded block directly and calls the compression function once, without the streaming
+SHA-256 code around it. A platform can replace this step (`shr_sha256_set_mid16`), which the ESP32-P4 firmware uses
+for direct access to the SHA peripheral. The number of compressions is the same either way; what changes is the
+work around each one: on x86-64 about 5 % less time per signature (gcc 13, `-O2`). Building with
+`-DSHRINCS_GENERIC_THASH` switches the path off for comparison; `make test-generic` runs all tests that way.
+
+## Node cache
+
+The FXMSS nodes are hashes of WOTS+C public keys, so they are public. `shrincs_cache_build` stores every node below
+the root:
+- 32·d bytes for an unbalanced tree of depth d;
+- 16·(2^(d+1) − 2) bytes for a balanced tree, supported up to depth 16.
+
+`shrincs_cache_check` verifies a cache against the public key. `shrincs_sign_cached` then reads the authentication
+path instead of recomputing it. The signatures are byte-identical.
+
+- **For:** stateful signing becomes cheap and independent of the tree size. The cache can live in untrusted storage,
+  such as flash or the host, because it is public and checked before use. A shorter signing time also shortens the
+  window between incrementing the state counter and releasing the signature.
+- **Against:** it is memory the signer has to keep or fetch (32 KB for BXMSS depth 10). Building it costs once as
+  much as one signature without it. `shrincs_sign_cached` does not check the cache: with a damaged cache it returns
+  an invalid signature, and the leaf is spent. So check the cache with `shrincs_cache_check` before use, and verify
+  the signature before release. The
+  specification itself suggests caching FXMSS nodes; this is one concrete form of it, checked against the public key
+  so that it may live in untrusted storage. The idea is the standard one from XMSS implementations, not new.
+
+## Top tree cache (a prototype)
+
+The stateless path signs through five layers of XMSS trees. The top layer is a single tree, the same for every
+signature, and recomputing its authentication path is about one sixth of the work. `shrincs_top_cache_build` stores
+that tree's 1022 nodes below the root (16 352 bytes); `shrincs_top_cache_check` verifies them against the public
+key; `shrincs_sign_caches` then reads the path. The signatures are byte-identical.
+
+- **For:** 17 % fewer compressions per stateless signature (measured: 1 707 517 without, 1 415 745 with the
+  cache, for the same message). The nodes are public, so the cache may live in untrusted storage. Only path nodes
+  come from the cache; the values that the one-time keys sign are always recomputed. A wrong cache therefore gives
+  an invalid signature, but it cannot make a one-time key sign two different values (`make test` signs with three
+  caches in which every node is wrong: rejected by the check, signature invalid, all bytes before the top path
+  unchanged).
+- **Against:** 16 KB to keep or fetch, and building it costs about as much as the saving of one signature, so it
+  pays off from the second stateless signature on (key generation computes the same nodes; handing them out there
+  would make the cache free, which is not implemented). The gain is modest: the stateless path stays slow. Caching the
+  next layer as well would need 512 such trees (about 8 MB). The idea is the usual one from SPHINCS+
+  implementations, not new. The firmware's measurement program covers it, on the board as well (3.66 s instead of
+  4.37 s per stateless signature on the ESP32-P4); the store-then-sign program does not use it.
+
+## State
+
+SHRINCS's compact path is stateful: a leaf must never sign two different messages. This library does not track
+state. A signer has to increment its counter durably **before** signing and release a signature only afterwards
+(*store-then-sign*). It has to fall back to the stateless path when its state is uncertain.
+
+`firmware/esp32p4/` contains a store-then-sign signer and a power-cut test for Espressif's emulator. It uses a model of
+a monotonic counter, with negative controls that must fail. A test with a real secure element (NXP SE050E) is
+planned.
+
+## How this was made
+
+The code, tests and documentation are by 21 Fruits, written with AI assistance. Every result is checked against the
+SHRINCS authors' reference and against independent code (Python's standard library, OpenSSL); see *How to check it
+yourself*. 21 Fruits stands behind this work.
+
+## License and contact
+
+MIT, see [LICENSE](LICENSE). Copyright (c) 2026 21 Fruits. The vectors in `test/vectors/authors/` come from the
+SHRINCS authors (CC0-1.0 OR MIT, as stated in the SHRINCS specification).
+
+Questions, corrections and findings are welcome as GitHub issues in this repository. If you find a problem that
+could affect anyone's funds, please do not post details publicly; write to security@21fruits.com instead.
+
+Thanks to the SHRINCS authors for a precise specification and an executable reference; both made it possible to
+check an independent implementation byte for byte.

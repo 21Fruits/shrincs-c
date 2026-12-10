@@ -1,0 +1,24 @@
+# Runs the tests on every push and pull request: the same commands as in the README.
+name: test
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0, pinned to the commit
+        with:
+          persist-credentials: false
+      - name: Build and test (gcc -O2)
+        run: make test
+      - name: Test with AddressSanitizer and UBSan
+        run: make test-asan
+      - name: Test with the one-block hash path switched off
+        run: make test-generic
+      - name: Fuzz smoke test (60 s per target, clang)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q clang libclang-rt-18-dev libssl-dev
+          make fuzz FUZZ_SEC=60

@@ -1,0 +1,7 @@
+# The SHRINCS code and both SHA-256 paths run from internal RAM instead of flash through the cache.
+[mapping:shrincs_fw_iram]
+archive: libmain.a
+entries:
+    sha_hw (noflash)
+    sha256 (noflash)
+    shrincs (noflash)

@@ -1,0 +1,13 @@
+# ESP32-P4 test firmware. No secure boot, no flash encryption: nothing here burns eFuses.
+CONFIG_IDF_TARGET="esp32p4"
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+CONFIG_SPIRAM=y
+CONFIG_FREERTOS_HZ=1000
+# The end-of-stack watchpoint slows all code on the ESP32-P4 (about 20 % reported elsewhere); the hardware stack guard
+# (CONFIG_ESP_SYSTEM_HW_STACK_GUARD, on by default) still catches overflows.
+# CONFIG_FREERTOS_WATCHPOINT_END_OF_STACK is not set
+CONFIG_COMPILER_STACK_CHECK_MODE_NORM=y
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+# Reproducible build: no build time or paths in the image, so anyone can rebuild it and compare the SHA-256.
+CONFIG_APP_REPRODUCIBLE_BUILD=y

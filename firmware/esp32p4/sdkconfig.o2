@@ -1,0 +1,2 @@
+# Optional: the measurement program compiled with -O2 instead of the ESP-IDF default -Og (see CMakeLists.txt).
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
