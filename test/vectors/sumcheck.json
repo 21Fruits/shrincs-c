@@ -1,5 +1,5 @@
 {
- "source": "SHRINCS reference impl/shrincs.py, commit f6ec72bce4835a4b881a759c464c34c1aeb6d7a8, grinding replaced by test/gen_sum_vectors.py",
+ "source": "SHRINCS reference impl/shrincs.py, commit 4a01ad55578d83931ffa4b29f6a8931691725a12, grinding replaced by test/gen_sum_vectors.py",
  "note": "every signature must be rejected: its WOTS+C index set does not have the constant sum",
  "signatures": [
   {

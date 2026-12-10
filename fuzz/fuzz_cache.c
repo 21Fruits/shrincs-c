@@ -113,7 +113,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)
      * compressions). */
     unsigned shape = sk[64], depth = sk[65];
     uint64_t ctr = d[4];
-    int invalid = shape > 1 || (shape == 1 && depth > SHRINCS_BXMSS_MAX_DEPTH);
+    int invalid = shape > 1 || depth == 0 || (shape == 1 && depth > SHRINCS_BXMSS_MAX_DEPTH);
     int stateful = (shape == 0 && depth > 0 && ctr <= depth) ||
                    (shape == 1 && depth > 0 && (depth >= 8 || ctr < (1u << depth)));
     if (invalid || stateful) {

@@ -1,7 +1,7 @@
 # shrincs-c
 
 An independent C implementation of **SHRINCS**, written from the specification and its executable reference. SHRINCS
-is the hash-based signature scheme proposed for a Bitcoin cryptography upgrade ([specification draft](https://github.com/SHRINCS/shrincs-bip), commit `f6ec72b`; discussion:
+is the hash-based signature scheme proposed for a Bitcoin cryptography upgrade ([specification draft](https://github.com/SHRINCS/shrincs-bip), commit `4a01ad5`; discussion:
 [Design for a Bitcoin cryptography upgrade](https://delvingbitcoin.org/t/design-for-a-bitcoin-cryptography-upgrade/3338)).
 It covers key generation, stateful signing (WOTS+C / FXMSS), stateless signing (the SLH-DSA-style hypertree with the
 SHRINCS parameter set) and verification. SHA-256 is part of the code; there are no other dependencies.
@@ -15,7 +15,7 @@ Please read this before using anything here.
 
 - **Research code, not reviewed.** It has not been audited. Do not use it to protect funds.
 - **It follows a draft.** The SHRINCS specification is a draft without a BIP number. A change upstream can change
-  every vector here; this repository is pinned to commit `f6ec72b`.
+  every vector here; this repository is pinned to commit `4a01ad5`.
 - **What our tests show:** the code computes the same bytes as the authors' reference on every vector we have and on
   every fuzzing input we compared.
 - **What they do not show:** that the scheme is secure, or that this code has no defects outside the tested cases.
@@ -23,9 +23,11 @@ Please read this before using anything here.
   and the ctx length check are now covered by dedicated vectors; removing the leaf-index range check or the
   minimum/maximum signature length is still not noticed (without a hash collision neither changes a result; the
   exact length check covers the rest).
-- **The library does not verify its own signatures** and does not check the integrity of the secret key. A signer
-  should verify every signature before releasing it (our firmware does); see also the authors' discussion of
-  fault-induced key changes.
+- **The library does not verify its own signatures, does not check the integrity of the secret key and has no fault
+  countermeasures.** Since `4a01ad5` the specification requires (MUST) that a secret key is not modified between
+  key generation and signing, and fault countermeasures for stateless signing on hardware where faults are a
+  concern; the caller has to provide both. A signer should also verify every signature before releasing it (our
+  firmware does), but by the specification that does not detect a fault during stateless signing.
 - **Constant time and side channels are not analysed.** Chain lengths depend on public values only. The SHA-256
   implementation and the memory access patterns have not been evaluated; power analysis and fault injection are out
   of scope here.
@@ -41,7 +43,7 @@ Please read this before using anything here.
   recursion). For the ESP32-P4 see the firmware results.
 - **No state management.** The library signs with the state counter it is given. Keeping that counter correct is the
   caller's job, and the hardest part of using SHRINCS safely. See the section *State* and the authors'
-  [`docs/state.md`](https://github.com/SHRINCS/shrincs-bip/blob/f6ec72bce4835a4b881a759c464c34c1aeb6d7a8/docs/state.md).
+  [`docs/state.md`](https://github.com/SHRINCS/shrincs-bip/blob/4a01ad55578d83931ffa4b29f6a8931691725a12/docs/state.md).
 - **Where it was tested:** on x86-64 Linux, on the ESP32-P4 in Espressif's emulator, and on a Waveshare ESP32-P4-Pico
   board (2026-12-10). Measurements, with their conditions, are in the section *Cost*.
 
@@ -99,12 +101,13 @@ What `make test` checks, with values that do not come from this code:
    bytes and four longer inputs.
 2. **The authors' vectors**, unchanged. Their SHA-256 must equal the fingerprints in the upstream repository. Keygen
    and signatures must match byte for byte.
-3. **Extra vectors** from the same upstream reference: depth 0, every leaf of the unbalanced depth-3 and balanced
+3. **Extra vectors** from the same upstream reference: every leaf of the unbalanced depth-3 and balanced
    depth-1 trees and four of eight leaves of a balanced depth-3 tree, counters past the last leaf, leaves at depth
    64, 65 and 70 (8-byte index), message lengths at SHA-256 block borders, ctx lengths 0, 1, 3, 14, 17 and 255,
    `opt_rand`.
 4. **Rejection:** every valid signature must fail after one changed byte (9 positions), when shortened, extended or
-   empty, and with another message, ctx or key.
+   empty, and with another message, ctx or key. Key generation and signing refuse an unknown shape, a balanced depth above 64 and a
+   depth of 0, as the specification requires.
 5. **Node cache:** the same signatures with the cache; a cache with one changed byte (5 positions per key) is
    rejected by `shrincs_cache_check`. **Top tree cache:** every stateless signature of the vectors is the same
    bytes with it; with one changed byte (7 positions, two keys) it is rejected by `shrincs_top_cache_check`.
@@ -119,7 +122,9 @@ What `make test` checks, with values that do not come from this code:
 `.github/workflows/test.yml` is set up to run `make test`, `make test-asan`, `make test-generic` and a short fuzzing
 run on every push.
 
-Result on 2026-12-09: **898 of 898 checks passed**, with `-O2` and with AddressSanitizer/UBSan. The compiler ran with
+Result on 2026-12-10, after moving to upstream commit `4a01ad5`: **884 of 884 checks passed**, with `-O2`, with
+AddressSanitizer/UBSan and with the generic hash path. (The count fell from 898 because the depth-0 vector was
+removed; depth 0 is now a rejection test.) The compiler ran with
 `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror`.
 
 **Fuzzing** (`fuzz/`): verification on arbitrary input, sign/verify round trips with eight tree shapes (each signature
@@ -135,13 +140,17 @@ second), so it reached far fewer inputs than the others.
 
 The node cache target is new and has only short runs so far. Against the code before the fix it found the read
 outside the cache buffer within a minute (three runs: 5, 17 and 53 seconds). On the current code, 2026-12-09, two and
-a half minutes per target: 104 011 inputs for the cache target, no findings in any of the four.
+a half minutes per target: 104 011 inputs for the cache target, no findings in any of the four. After moving to
+`4a01ad5` (2026-12-10), two minutes per target: 572 475 verifications, 594 round trips, 2.9 million SHA-256 inputs
+and 81 197 cache inputs, no findings.
 
 **Differential check against the reference:** `test/fuzz_differential.py` replays the fuzzing corpora against the
 authors' Python reference. Run their code in an environment of your choice; we used a separate one. Our run: the
 same answer on all 88 verification inputs, and all 107 round-trip signatures byte-identical. On the corpora of the
 overnight run: the same answer on all 42 verification inputs, and all 117 round-trip signatures byte-identical (one
-of them stateless; the reference needs about 10 seconds for each stateless signature).
+of them stateless; the reference needs about 10 seconds for each stateless signature). Against the reference at
+`4a01ad5` (2026-12-10): the same answer on all 44 verification inputs, and all 125 round-trip signatures
+byte-identical.
 
 ## Cost
 

@@ -866,6 +866,7 @@ static int check_structure(const uint8_t s[2])
 {
     if (s[0] != SHRINCS_SHAPE_UNBALANCED && s[0] != SHRINCS_SHAPE_BALANCED) return 0;
     if (s[0] == SHRINCS_SHAPE_BALANCED && s[1] > BXMSS_MAX_DEPTH) return 0;
+    if (s[1] == 0) return 0;   /* a depth-zero tree has no stateful signatures; the specification forbids it */
     return 1;
 }
 

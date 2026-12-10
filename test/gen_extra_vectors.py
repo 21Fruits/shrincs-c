@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Extra SHRINCS vectors from the authors' Python reference (github.com/SHRINCS/shrincs-bip, commit f6ec72b,
-impl/shrincs.py, CC0-1.0 OR MIT), beyond their own test_vectors/: message lengths across SHA-256 block borders,
-non-empty and maximal ctx, opt_rand, every leaf of small trees, out-of-range counters, depth 0, and an unbalanced
+"""Extra SHRINCS vectors from the authors' Python reference (github.com/SHRINCS/shrincs-bip, commit 4a01ad5,
+impl/shrincs.py, CC0-1.0 OR MIT), beyond their own vectors/: message lengths across SHA-256 block borders,
+non-empty and maximal ctx, opt_rand, every leaf of small trees, out-of-range counters, and an unbalanced
 tree deeper than 64 (8-byte leaf index). Seeds are derived from public labels, as in the authors' generator.
 
-Run it inside a checkout of github.com/SHRINCS/shrincs-bip at commit f6ec72b (the reference is the authors' code;
+Run it inside a checkout of github.com/SHRINCS/shrincs-bip at commit 4a01ad5 (the reference is the authors' code;
 we run it in a separate environment):
     cd <shrincs-bip checkout> && python3 <this file> > extra.json
 Output: test/vectors/extra.json
@@ -20,7 +20,6 @@ from impl import shrincs  # noqa: E402
 KEYS = [  # label, shape, depth
     ("extra-u3", shrincs.FXMSS_SHAPE_UNBALANCED, 3),
     ("extra-b3", shrincs.FXMSS_SHAPE_BALANCED, 3),
-    ("extra-u0", shrincs.FXMSS_SHAPE_UNBALANCED, 0),
     ("extra-b1", shrincs.FXMSS_SHAPE_BALANCED, 1),
     ("extra-u70", shrincs.FXMSS_SHAPE_UNBALANCED, 70),
     ("p4-u31", shrincs.FXMSS_SHAPE_UNBALANCED, 31),   # device measurement (ESP32-P4)
@@ -39,7 +38,6 @@ SIGNS = [
     ("extra-b3", 5, 120, 17, None),
     ("extra-b3", 7, 32, 0, None),
     ("extra-b3", 8, 10, 255, None),       # stateless
-    ("extra-u0", 0, 5, 0, None),          # depth 0: stateless only
     ("extra-b1", 0, 5, 0, None),
     ("extra-b1", 1, 5, 0, None),
     ("extra-b1", None, 64, 0, "r2"),      # explicit stateless with opt_rand
@@ -65,7 +63,7 @@ def label_bytes(label, n):
 
 def main():
     keys = {}
-    out = {"source": "SHRINCS reference impl/shrincs.py, commit f6ec72bce4835a4b881a759c464c34c1aeb6d7a8",
+    out = {"source": "SHRINCS reference impl/shrincs.py, commit 4a01ad55578d83931ffa4b29f6a8931691725a12",
            "keys": [], "signatures": []}
     for label, shape, depth in KEYS:
         seed = label_bytes(label, 48)

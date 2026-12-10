@@ -30,7 +30,7 @@ extern "C" {
 #define SHRINCS_BXMSS_MAX_DEPTH   64
 
 #define SHRINCS_OK                 0
-#define SHRINCS_ERR_STRUCTURE     -1   /* unknown shape or balanced depth > 64 */
+#define SHRINCS_ERR_STRUCTURE     -1   /* unknown shape, depth 0 or balanced depth > 64 */
 #define SHRINCS_ERR_GRIND         -2   /* no WOTS+C counter found (practically impossible) */
 #define SHRINCS_ERR_ARG           -3   /* ctx longer than 255 bytes */
 #define SHRINCS_ERR_CACHE         -4   /* node cache of the wrong size, or not matching the key */

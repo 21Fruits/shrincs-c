@@ -8,7 +8,7 @@ fuzz/fuzz_roundtrip.c) must be byte-identical to the reference's own signature a
 Step 1 (WSL, our side, standard library only): decode every corpus file of the verify fuzzer exactly as
 fuzz/fuzz_verify.c does, ask the C test driver, write one JSON line per input.
     python3 -I test/fuzz_differential.py export build/shrincs_cli build/fuzz/run/verify > build/fuzz/differential.jsonl
-Step 2 (inside a checkout of github.com/SHRINCS/shrincs-bip at f6ec72b, preferably in a separate environment):
+Step 2 (inside a checkout of github.com/SHRINCS/shrincs-bip at 4a01ad5, preferably in a separate environment):
     python3 fuzz_differential.py check < differential.jsonl
 prints every input where the reference disagrees or raises, and a summary line. Roundtrip:
     python3 -I test/fuzz_differential.py export-rt build/shrincs_cli build/fuzz/run/roundtrip > build/fuzz/rt.jsonl
@@ -53,7 +53,7 @@ def export(cli_path, corpus):
                           "c": r}))
 
 
-STRUCTS = [(0, 0), (0, 1), (0, 3), (0, 9), (0, 70), (1, 1), (1, 2), (1, 4)]   # as fuzz_roundtrip.c
+STRUCTS = [(0, 2), (0, 1), (0, 3), (0, 9), (0, 70), (1, 1), (1, 2), (1, 4)]   # as fuzz_roundtrip.c
 
 
 def fuzz_seed(i):

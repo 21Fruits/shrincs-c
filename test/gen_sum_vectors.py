@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Invalid SHRINCS vectors that isolate the WOTS+C constant-sum check, from the authors' Python reference
-(github.com/SHRINCS/shrincs-bip, commit f6ec72b, impl/shrincs.py, CC0-1.0 OR MIT).
+(github.com/SHRINCS/shrincs-bip, commit 4a01ad5, impl/shrincs.py, CC0-1.0 OR MIT).
 
 Each signature is made by the reference with its grinding replaced: it takes the lowest counter whose index set does
 NOT have the constant sum and signs the chains for exactly that index set. Everything else (R, leaf index, chains,
@@ -10,7 +10,7 @@ authentication path) is what an honest signer would produce. The generator check
 so a verifier that forgets the check would accept these vectors, and a test with them catches that mistake.
 The published vectors do not: a verifier without the check still rejects all of them.
 
-Run it inside a checkout of github.com/SHRINCS/shrincs-bip at commit f6ec72b (the authors' code; we run it in a
+Run it inside a checkout of github.com/SHRINCS/shrincs-bip at commit 4a01ad5 (the authors' code; we run it in a
 separate environment), with the keys of test/vectors/extra.json next to it:
     cd <shrincs-bip checkout> && python3 <this file> <extra.json> > sumcheck.json
 Output: test/vectors/sumcheck.json
@@ -55,7 +55,7 @@ def label_bytes(label, n):
 
 def main():
     keys = {k["label"]: k for k in json.load(open(sys.argv[1]))["keys"]}
-    out = {"source": "SHRINCS reference impl/shrincs.py, commit f6ec72bce4835a4b881a759c464c34c1aeb6d7a8, "
+    out = {"source": "SHRINCS reference impl/shrincs.py, commit 4a01ad55578d83931ffa4b29f6a8931691725a12, "
                      "grinding replaced by test/gen_sum_vectors.py",
            "note": "every signature must be rejected: its WOTS+C index set does not have the constant sum",
            "signatures": []}

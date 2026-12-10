@@ -11,7 +11,7 @@
 #include "sha256.h"
 #include "shrincs.h"
 
-static const uint8_t STRUCTS[][2] = {{0, 0}, {0, 1}, {0, 3}, {0, 9}, {0, 70}, {1, 1}, {1, 2}, {1, 4}};
+static const uint8_t STRUCTS[][2] = {{0, 2}, {0, 1}, {0, 3}, {0, 9}, {0, 70}, {1, 1}, {1, 2}, {1, 4}};
 #define NKEYS (sizeof STRUCTS / sizeof STRUCTS[0])
 static uint8_t sk[NKEYS][SHRINCS_SECKEY_BYTES], pk[NKEYS][SHRINCS_PUBKEY_BYTES];
 static uint8_t sig[SHRINCS_SIG_BYTES_MAX], sig2[SHRINCS_SIG_BYTES_MAX];

@@ -3,7 +3,7 @@
 
 1. SHA-256: FIPS 180-4 examples and Python's hashlib on every length 0..300 plus a few long inputs.
 2. The authors' test vectors (test/vectors/authors/keygen.csv, signatures_valid.csv), regenerated from their
-   reference at commit f6ec72b; the SHA-256 of each file must equal the fingerprint they committed.
+   reference at commit 4a01ad5; the SHA-256 of each file must equal the fingerprint they committed.
 3. Extra vectors from the same reference (test/vectors/extra.json, test/gen_extra_vectors.py).
 4. Rejection: every valid signature, changed in one byte, shortened, lengthened, or checked against another message,
    ctx or key, must fail.
@@ -29,7 +29,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VEC = os.path.join(ROOT, "test", "vectors")
-FINGERPRINTS = {  # test_vectors/*.csv.fp in github.com/SHRINCS/shrincs-bip at commit f6ec72b
+FINGERPRINTS = {  # vectors/*.csv.fp in github.com/SHRINCS/shrincs-bip at commit 4a01ad5
     "keygen.csv": "bb95274a3fdcca72c7743fe0f4336827e62bab92f8a048320edacfc0548f672a",
     "signatures_valid.csv": "d63891b6bbc7076b8e7b2b7e8c8e6a8ed346d45f1b2f77c2d37f49a9e21c364a",
 }
@@ -135,9 +135,8 @@ def test_extra(cli):
         label = "extra %s ctr %s" % (s["key"], ctr)
         sig = cli.run("sign", k["seckey"], s["message"], s["ctx"], s["opt_rand"] or "", ctr)
         check(sig == s["signature"], label)
-        if bytes.fromhex(k["structure"])[1] > 0:     # depth 0 has no node cache
-            sigc = cli.run("signc", k["seckey"], s["message"], s["ctx"], s["opt_rand"] or "", ctr)
-            check(sigc == s["signature"], label + " with node cache")
+        sigc = cli.run("signc", k["seckey"], s["message"], s["ctx"], s["opt_rand"] or "", ctr)
+        check(sigc == s["signature"], label + " with node cache")
         if s["signature"].startswith("ff"):
             sigt = cli.run("signt", k["seckey"], s["message"], s["ctx"], s["opt_rand"] or "", ctr)
             check(sigt == s["signature"], label + " with top tree cache")
@@ -168,6 +167,12 @@ def test_extra(cli):
     sk = keys["extra-u3"]["seckey"]
     check(cli.run("keygen", "00" * 48, "0200").startswith("ERR -1"), "unknown shape accepted")
     check(cli.run("keygen", "00" * 48, "0141").startswith("ERR -1"), "balanced depth 65 accepted")
+    for structure in ("0000", "0100"):                # depth 0 is forbidden for both shapes (upstream #157)
+        check(cli.run("keygen", "00" * 48, structure).startswith("ERR -1"), "depth 0 accepted, " + structure)
+        zero = sk[:128] + structure + sk[132:]
+        for ctr in ("0", "-"):
+            check(cli.run("sign", zero, "00", "", "", ctr).startswith("ERR -1"),
+                  "signing with depth 0 accepted, %s ctr %s" % (structure, ctr))
     check(cli.run("sign", sk, "00", "00" * 256, "", "0").startswith("ERR"), "ctx of 256 bytes accepted")
     # Verifier side of the ctx limit. The bound message is 0x00 || len(ctx) || ctx || root || message, and a length
     # of 256 would be written as the byte 0. With X = root || Y (256 bytes) and M = Y || root || m, the pair
@@ -203,9 +208,9 @@ def test_calls(cli, keys):
     check(len(out) == 3 and out[0] == str(siglen), "cost command")
     out = cli.run("costc", sk, "1").split()
     check(len(out) == 5 and out[:2] == ["96", str(siglen)], "costc command")
-    # A cache pointer with length 0 must be refused. Balanced trees deeper than 16 and depth 0 have no node cache
+    # A cache pointer with length 0 must be refused. Balanced trees deeper than 16 have no node cache
     # (size 0), so the length alone would match there; the key material of these secret keys is arbitrary.
-    for structure in ("0003", "0000", "0111", "0140"):
+    for structure in ("0003", "0111", "0140"):
         odd = sk[:128] + structure + sk[132:]
         check(cli.run("signc0", odd, "0") == "ERR -4", "cache of length 0 accepted, structure " + structure)
 
