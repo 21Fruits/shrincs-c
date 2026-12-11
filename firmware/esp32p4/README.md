@@ -44,6 +44,15 @@ of ESP-IDF instead, as the firmware did before 2026-12-09. Both give the same si
 compressions; the builds exist to measure the difference in time on a board. The start line of the log names the
 path (`hash one-block` or `hash generic`).
 
+**With a secure element on the same chip (e.g. an NXP SE05x over SCP03):** on the ESP32-P4 the SHA and AES
+peripherals share one lock in ESP-IDF (`esp_security/src/esp_crypto_lock.c` in v6.1.1, "sharing a reserved GDMA
+channel"; `mbedtls/port/sha/core/sha.c` and `mbedtls/port/aes/esp_aes.c` both take it). `sha_hw_start()` holds the SHA
+peripheral, and with it that lock, until `sha_hw_stop()`. A firmware that also talks to a secure element through an
+encrypted channel (AES) must therefore keep this window around the signing call only, never around counter commands:
+in our internal emulator test of such a combination the firmware hung without an error message when the window was
+open during the secure element's session setup. The direct register path must never run outside the window either,
+or SHA and AES could share the GDMA channel unlocked. This firmware itself uses no secure element.
+
 **Reproducible build:** the image carries no build time and no paths (`CONFIG_APP_REPRODUCIBLE_BUILD`, fixed version
 in `version.txt`, the path of `src/` mapped to a fixed name). With the same ESP-IDF version (v6.1.1) and its
 toolchain, a rebuild gives the same bytes. We checked this on 2026-12-08 by building in two different folders: the

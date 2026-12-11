@@ -33,6 +33,12 @@ FINGERPRINTS = {  # vectors/*.csv.fp in github.com/SHRINCS/shrincs-bip at commit
     "keygen.csv": "bb95274a3fdcca72c7743fe0f4336827e62bab92f8a048320edacfc0548f672a",
     "signatures_valid.csv": "d63891b6bbc7076b8e7b2b7e8c8e6a8ed346d45f1b2f77c2d37f49a9e21c364a",
 }
+# Negative vectors from the open pull request SHRINCS/shrincs-bip#144 at commit eec73d1 (provisional, replaced by the
+# merged state once it lands): vectors/*.csv.fp of that commit.
+FINGERPRINTS_PR144 = {
+    "signatures_valid.csv": "7bb32efe92b6e2f54fceb21a0cba7c570c4c67b7891a3e15cd5473a3fdde179b",
+    "signatures_invalid.csv": "9340b708a3a6e8b9eacd75416ea1ae9b19f0512b7176f31d8ed0af439b0f6a06",
+}
 
 passed = 0
 failed = 0
@@ -83,6 +89,26 @@ def read_csv(name):
         check(hashlib.sha256(f.read()).hexdigest() == FINGERPRINTS[name], "fingerprint " + name)
     with open(path, encoding="utf-8", newline="") as f:
         return list(csv.DictReader(f))
+
+
+def test_pr144(cli):
+    """Valid signatures must be reproduced and accepted, every invalid one rejected (an argument the interface refuses,
+    such as an empty public key, counts as rejected)."""
+    rows = {}
+    for name, fp in FINGERPRINTS_PR144.items():
+        path = os.path.join(VEC, "pr144", name)
+        with open(path, "rb") as f:
+            check(hashlib.sha256(f.read()).hexdigest() == fp, "fingerprint pr144/" + name)
+        with open(path, encoding="utf-8", newline="") as f:
+            rows[name] = list(csv.DictReader(f))
+    for i, row in enumerate(rows["signatures_valid.csv"], 1):
+        ctr = row["state_ctr"] if row["state_ctr"] != "" else "-"
+        check(cli.run("sign", row["seckey"], row["message"], row["ctx"], row["opt_rand"], ctr) == row["signature"],
+              "PR 144 valid signature %d reproduced" % i)
+        check(cli.verify(row["pubkey"], row["message"], row["ctx"], row["signature"]), "PR 144 valid signature %d" % i)
+    for i, row in enumerate(rows["signatures_invalid.csv"], 1):
+        out = cli.run("verify", row["pubkey"], row["message"], row["ctx"], row["signature"])
+        check(out != "1", "PR 144 invalid vector %d accepted: %s" % (i, row["comment"]))
 
 
 def rejections(cli, pk, msg, ctx, sig, other_pk, label):
@@ -287,6 +313,7 @@ def main():
     keys = test_extra(cli)
     test_calls(cli, keys)
     test_sumcheck(cli)
+    test_pr144(cli)
     test_checked(cli, keys)
     print("RESULT: %d passed, %d failed" % (passed, failed))
     sys.exit(1 if failed else 0)

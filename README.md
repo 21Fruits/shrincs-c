@@ -60,6 +60,7 @@ Please read this before using anything here.
 | `test/` | tests, vector generator, fuzzing corpus and differential scripts |
 | `test/vectors/` | the authors' vectors and extra vectors from their reference ([origin](test/vectors/README.md)) |
 | `fuzz/` | libFuzzer targets |
+| `docs/signer-guide.md` | a guide for implementers of SHRINCS on a signing device: what to do, why, how we checked it, what is not checked |
 | `firmware/esp32p4/` | test firmware for the ESP32-P4, on a board or in Espressif's emulator: measurements and a power-cut test of store-then-sign ([details](firmware/esp32p4/README.md)) |
 
 API (`src/shrincs.h`):
@@ -125,12 +126,22 @@ What `make test` checks, with values that do not come from this code:
    defects we found in a review of our own code on 2026-12-09 (undefined behaviour, and a read outside the cache
    buffer); the tests did not exercise either before.
 
-`.github/workflows/test.yml` is set up to run `make test`, `make test-asan`, `make test-generic`, `make test-fault`
-and a short fuzzing run on every push.
+**FIPS 205 conformance of the stateless part:** `make test-slhdsa` builds the library with the parameter set
+SLH-DSA-SHA2-128s instead of SHRINCS's (`-DSHRINCS_SLH_DSA_128S`, a test build only) and runs NIST's ACVP vectors
+for it: key generation, signing (deterministic and with additional randomness) and verification, pure external
+interface ([test/vectors](test/vectors/README.md)). Result on 2026-12-11: **38 of 38** (10 key pairs, 14
+signatures byte for byte, 14 verification results including 12 invalid signatures), also with AddressSanitizer/UBSan
+and with the generic hash path. Not covered: the internal and pre-hash interfaces, and the other parameter sets.
+The SHRINCS parameter set itself has no NIST vectors; this checks the code that both share.
 
-Result on 2026-12-11, after moving to upstream commit `4a01ad5` and adding checked signing with the hash
-self-test: **895 of 895 checks passed**, with `-O2`, with AddressSanitizer/UBSan and with the generic hash path;
-`make test-fault`: 981 of 981.
+`.github/workflows/test.yml` is set up to run `make test`, `make test-asan`, `make test-generic`, `make test-fault`,
+`make test-slhdsa` and a short fuzzing run on every push.
+
+Result on 2026-12-11, after moving to upstream commit `4a01ad5`, adding checked signing with the hash self-test and
+the provisional negative vectors of the open pull request #144 (`eec73d1`, see [test/vectors](test/vectors/README.md)):
+**1055 of 1055 checks passed**, with `-O2`, with AddressSanitizer/UBSan and with the generic hash path;
+`make test-fault`: 1141 of 1141. With the WOTS+C constant-sum check removed, exactly the eight constant-sum vectors of
+#144 are accepted.
 (The count fell from 898 because the depth-0 vector was removed; depth 0 is now a rejection test.) The compiler ran with
 `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror`.
 

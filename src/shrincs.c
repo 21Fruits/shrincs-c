@@ -1,5 +1,5 @@
 /* SHRINCS, own C implementation. See shrincs.h for scope and source.
- * Structure follows the specification's algorithm list (impl/shrincs.py at commit f6ec72b); names in comments refer
+ * Structure follows the specification's algorithm list (impl/shrincs.py at commit 4a01ad5); names in comments refer
  * to it. All multi-byte integers are big-endian, as in the specification.
  * Copyright (c) 2026 21 Fruits. MIT License.
  */
@@ -12,10 +12,20 @@
 #define N 16
 #define WOTS_C_CHAIN_BITS 4
 #define WOTS_TW_CHAIN_BITS 4
+#ifndef SHRINCS_SLH_DSA_128S
 #define SPHX_LAYER_COUNT 5
 #define SPHX_XMSS_HEIGHT 9
 #define SPHX_FORS_HEIGHT 13
 #define SPHX_FORS_COUNT 10
+#else
+/* Test builds only: the stateless part with the FIPS 205 parameter set SLH-DSA-SHA2-128s (h = 63, d = 7, h' = 9,
+ * a = 12, k = 14, lg_w = 4, m = 30), to check it against NIST's ACVP vectors (make test-slhdsa). Never a real build:
+ * the SHRINCS functions keep their sizes and are not usable in it. */
+#define SPHX_LAYER_COUNT 7
+#define SPHX_XMSS_HEIGHT 9
+#define SPHX_FORS_HEIGHT 12
+#define SPHX_FORS_COUNT 14
+#endif
 #define FXMSS_HEIGHT 255
 #define BXMSS_MAX_DEPTH 64
 #define FXMSS_INDEX_BITS 64
@@ -36,17 +46,20 @@
 #define FXMSS_SIGNATURE_SIZE_MAX (2 + WOTS_C_CHAINS_SIZE + N * FXMSS_HEIGHT)
 #define SF_SIGNATURE_SIZE_MIN (1 + N + 1 + FXMSS_SIGNATURE_SIZE_MIN)
 #define SF_SIGNATURE_SIZE_MAX (1 + N + 8 + FXMSS_SIGNATURE_SIZE_MAX)
-#define FORS_DIGEST_SIZE 17                        /* ceil(10*13 / 8) */
+#define FORS_DIGEST_SIZE ((SPHX_FORS_COUNT * SPHX_FORS_HEIGHT + 7) / 8)   /* 17 = ceil(10*13 / 8) */
 #define FORS_SIGNATURE_SIZE (N * SPHX_FORS_COUNT * (SPHX_FORS_HEIGHT + 1))
 #define SPHX_TREE_INDEX_BITS (SPHX_XMSS_HEIGHT * (SPHX_LAYER_COUNT - 1)) /* 36 */
-#define SPHX_DIGEST_TREE_INDEX_SIZE 5
+#define SPHX_DIGEST_TREE_INDEX_SIZE ((SPHX_TREE_INDEX_BITS + 7) / 8)       /* 5 */
 #define SPHX_DIGEST_LEAF_INDEX_SIZE 2
 #define SPHX_SIGNATURE_SIZE (N + FORS_SIGNATURE_SIZE + HYPERTREE_SIGNATURE_SIZE)
 #define SL_SIGNATURE_SIZE (1 + SPHX_SIGNATURE_SIZE)
 
-#if SL_SIGNATURE_SIZE != SHRINCS_SL_SIG_BYTES || SF_SIGNATURE_SIZE_MIN != SHRINCS_SF_SIG_BYTES_MIN || \
-    SF_SIGNATURE_SIZE_MAX != SHRINCS_SF_SIG_BYTES_MAX
+#if !defined(SHRINCS_SLH_DSA_128S) && (SL_SIGNATURE_SIZE != SHRINCS_SL_SIG_BYTES || \
+    SF_SIGNATURE_SIZE_MIN != SHRINCS_SF_SIG_BYTES_MIN || SF_SIGNATURE_SIZE_MAX != SHRINCS_SF_SIG_BYTES_MAX)
 #error "size constants out of sync with shrincs.h"
+#endif
+#if FORS_DIGEST_SIZE + SPHX_DIGEST_TREE_INDEX_SIZE + SPHX_DIGEST_LEAF_INDEX_SIZE > 32
+#error "the message digest must fit one SHA-256 output (one MGF1 block)"
 #endif
 
 /* ---- Address types ---- */
@@ -224,7 +237,7 @@ static void h_grind(uint8_t out[N], const kctx *k, uint8_t height, uint64_t inde
 /* ---- Message pieces: 0x00 || len(ctx) || ctx || root || message (contextualized / bound message) ---- */
 typedef struct {
     const uint8_t *ctx; size_t ctxlen;
-    const uint8_t *root;               /* sf_root (stateless) or sl_root (stateful) */
+    const uint8_t *root;               /* sf_root (stateless) or sl_root (stateful); NULL: none (SLH-DSA test) */
     const uint8_t *msg; size_t msglen;
 } bmsg;
 
@@ -233,7 +246,7 @@ static void bmsg_update(shr_sha256_ctx *c, const bmsg *m)
     uint8_t hdr[2] = {0, (uint8_t)m->ctxlen};
     shr_sha256_update(c, hdr, 2);
     shr_sha256_update(c, m->ctx, m->ctxlen);
-    shr_sha256_update(c, m->root, N);
+    if (m->root) shr_sha256_update(c, m->root, N);
     shr_sha256_update(c, m->msg, m->msglen);
 }
 
@@ -1101,3 +1114,46 @@ int shrincs_verify(const uint8_t *msg, size_t msglen, const uint8_t *sig, size_t
         return memcmp(root, sf_root, N) == 0;
     }
 }
+
+#ifdef SHRINCS_SLH_DSA_128S
+/* Test builds only: FIPS 205 slh_keygen_internal, slh_sign and slh_verify (pure, external interface, Algorithms 18,
+ * 22 and 24) with the parameter set above. sk = sk_seed || sk_prf || pk_seed || pk_root, pk = pk_seed || pk_root. */
+void shrincs_slhdsa_keygen(uint8_t sk[4 * N], uint8_t pk[2 * N], const uint8_t sk_seed[N], const uint8_t sk_prf[N],
+                           const uint8_t pk_seed[N])
+{
+    kctx k;
+    kctx_init(&k, pk_seed, sk_seed);
+    memcpy(sk, sk_seed, N);
+    memcpy(sk + N, sk_prf, N);
+    memcpy(sk + 2 * N, pk_seed, N);
+    xmss_node(sk + 3 * N, &k, 0, SPHX_XMSS_HEIGHT, SPHX_LAYER_COUNT - 1, 0);
+    memcpy(pk, sk + 2 * N, 2 * N);
+    wipe(&k, sizeof k);
+}
+
+size_t shrincs_slhdsa_sig_bytes(void) { return SPHX_SIGNATURE_SIZE; }
+
+int shrincs_slhdsa_sign(uint8_t *sig, const uint8_t sk[4 * N], const uint8_t *msg, size_t msglen, const uint8_t *ctx,
+                        size_t ctxlen, const uint8_t *addrnd)
+{
+    kctx k;
+    bmsg m;
+    if (ctxlen > SHRINCS_CTX_BYTES_MAX) return SHRINCS_ERR_ARG;
+    m.ctx = ctx; m.ctxlen = ctxlen; m.root = NULL; m.msg = msg; m.msglen = msglen;
+    kctx_init(&k, sk + 2 * N, sk);
+    slh_dsa_sign(sig, &m, &k, sk + N, sk + 3 * N, addrnd, NULL);
+    wipe(&k, sizeof k);
+    return SHRINCS_OK;
+}
+
+int shrincs_slhdsa_verify(const uint8_t pk[2 * N], const uint8_t *msg, size_t msglen, const uint8_t *ctx,
+                          size_t ctxlen, const uint8_t *sig, size_t siglen)
+{
+    kctx k;
+    bmsg m;
+    if (ctxlen > SHRINCS_CTX_BYTES_MAX) return 0;
+    m.ctx = ctx; m.ctxlen = ctxlen; m.root = NULL; m.msg = msg; m.msglen = msglen;
+    kctx_init(&k, pk, NULL);
+    return slh_dsa_verify(&m, sig, siglen, &k, pk + N);
+}
+#endif

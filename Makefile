@@ -4,6 +4,7 @@
 #   make test-asan    the same with AddressSanitizer and UBSan
 #   make test-generic the tests with the one-block hash path switched off (SHRINCS_GENERIC_THASH)
 #   make test-fault   the tests with a fault-injection hook (SHRINCS_FAULT_TEST), checks shrincs_sign_checked
+#   make test-slhdsa  the stateless part with FIPS 205 SLH-DSA-SHA2-128s parameters against NIST ACVP vectors
 #   make test-residue search the stack for secrets after each call (test/residue.c), with the compilers found
 #   make fuzz         libFuzzer targets in fuzz/, FUZZ_SEC seconds each (default 600)
 #   make clean
@@ -45,6 +46,13 @@ $(OUT)/shrincs_cli_fault: $(SRC) $(HDR) tools/shrincs_cli.c
 test-fault: $(OUT)/shrincs_cli_fault
 	$(PY) -I test/test_shrincs.py $(OUT)/shrincs_cli_fault
 
+$(OUT)/slhdsa_cli: $(SRC) $(HDR) tools/slhdsa_cli.c
+	mkdir -p $(OUT)
+	$(CC) -O2 $(CFLAGS) -DSHRINCS_SLH_DSA_128S $(SRC) tools/slhdsa_cli.c -o $@
+
+test-slhdsa: $(OUT)/slhdsa_cli
+	$(PY) -I test/test_slhdsa.py $(OUT)/slhdsa_cli
+
 # One build per compiler and optimisation level; a compiler that is not installed is skipped.
 RESIDUE_CC   ?= gcc clang
 RESIDUE_OPT  ?= -O0 -Og -O2
@@ -77,4 +85,4 @@ fuzz: $(addprefix $(OUT)/fuzz/fuzz_,$(FUZZ_TARGETS))
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all test test-asan test-generic test-fault test-residue fuzz clean
+.PHONY: all test test-asan test-generic test-fault test-slhdsa test-residue fuzz clean

@@ -110,6 +110,17 @@ int shrincs_sign_checked(uint8_t *sig, size_t *siglen, const uint8_t *msg, size_
  * platform's hardware hook). 1 if every answer is right, else 0. 7 compressions. */
 int shrincs_hash_selftest(void);
 
+#ifdef SHRINCS_SLH_DSA_128S
+/* Test builds only (make test-slhdsa): FIPS 205 SLH-DSA-SHA2-128s, pure external interface. */
+void shrincs_slhdsa_keygen(uint8_t sk[64], uint8_t pk[32], const uint8_t sk_seed[16], const uint8_t sk_prf[16],
+                           const uint8_t pk_seed[16]);
+size_t shrincs_slhdsa_sig_bytes(void);
+int shrincs_slhdsa_sign(uint8_t *sig, const uint8_t sk[64], const uint8_t *msg, size_t msglen, const uint8_t *ctx,
+                        size_t ctxlen, const uint8_t *addrnd);   /* addrnd: 16 bytes, or NULL for deterministic */
+int shrincs_slhdsa_verify(const uint8_t pk[32], const uint8_t *msg, size_t msglen, const uint8_t *ctx,
+                          size_t ctxlen, const uint8_t *sig, size_t siglen);
+#endif
+
 #ifdef SHRINCS_FAULT_TEST
 void shrincs_fault_arm(unsigned long n);       /* test builds only: corrupt the n-th tweakable hash (0: none) */
 unsigned long shrincs_fault_calls(void);       /* tweakable hashes since the last shrincs_fault_arm */
