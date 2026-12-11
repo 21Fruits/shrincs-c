@@ -156,6 +156,17 @@ static void one_block(uint8_t out[N], const kctx *k, uint8_t blk[64], size_t n)
 }
 #endif
 
+#ifdef SHRINCS_FAULT_TEST
+/* Test builds only: flip one bit in the output of the n-th tweakable hash after shrincs_fault_arm(n), to check that
+ * shrincs_sign_checked notices a computation fault. Never defined in a real build. */
+static unsigned long fault_at, fault_calls;
+void shrincs_fault_arm(unsigned long n) { fault_at = n; fault_calls = 0; }
+unsigned long shrincs_fault_calls(void) { return fault_calls; }
+#define FAULT_POINT(out) do { if (++fault_calls == fault_at) (out)[0] ^= 1; } while (0)
+#else
+#define FAULT_POINT(out) do { } while (0)
+#endif
+
 static void thash(uint8_t out[N], const kctx *k, const uint8_t a[22], const uint8_t *m, size_t mlen)
 {
 #ifndef SHRINCS_GENERIC_THASH
@@ -164,6 +175,7 @@ static void thash(uint8_t out[N], const kctx *k, const uint8_t a[22], const uint
         memcpy(blk.b, a, 22);
         memcpy(blk.b + 22, m, mlen);      /* m may be out: it is copied before out is written */
         one_block(out, k, blk.b, 22 + mlen);
+        FAULT_POINT(out);
         return;
     }
 #endif
@@ -174,6 +186,7 @@ static void thash(uint8_t out[N], const kctx *k, const uint8_t a[22], const uint
     shr_sha256_final(&c, d);
     memcpy(out, d, N);
     wipe(d, sizeof d);                    /* for the PRF this is a secret chain or FORS value */
+    FAULT_POINT(out);
 }
 
 static void prf(uint8_t out[N], const kctx *k, const uint8_t a[22])
@@ -979,6 +992,83 @@ int shrincs_sign_caches(uint8_t *sig, size_t *siglen, const uint8_t *msg, size_t
     }
     wipe(&k, sizeof k);
     return r;
+}
+
+/* Known-answer test of the installed SHA-256 paths: the streaming hash (compression function) and the short hash
+ * from a midstate (shr_sha256_mid16, the hot path, possibly a hardware hook). Reference digests from Python's
+ * hashlib. A permanent defect of the hash, which shrincs_sign_checked's second computation would repeat identically,
+ * makes this fail; costs 7 compressions. Returns 1 if every answer is right. */
+static void kat_pattern(uint8_t *p, size_t n, unsigned a, unsigned b)
+{
+    for (size_t i = 0; i < n; i++) p[i] = (uint8_t)((i * a + b) & 0xff);
+}
+
+static int kat_mid16(const uint32_t mid[8], const uint8_t *m, size_t n, size_t prefix, const uint8_t want[16])
+{
+    union { uint8_t b[64]; uint32_t w[16]; } blk;
+    uint8_t out[16];
+    uint32_t bits = (uint32_t)(prefix + n) * 8;
+    memset(blk.b, 0, sizeof blk.b);
+    memcpy(blk.b, m, n);
+    blk.b[n] = 0x80;
+    blk.b[62] = (uint8_t)(bits >> 8);
+    blk.b[63] = (uint8_t)bits;
+    shr_sha256_mid16(out, mid, blk.b);
+    return memcmp(out, want, sizeof out) == 0;
+}
+
+int shrincs_hash_selftest(void)
+{
+    static const uint8_t abc[16] = {0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23};
+    static const uint8_t m38[16] = {0x14, 0xab, 0xb3, 0xb5, 0xe6, 0xc4, 0xe3, 0x0f, 0x55, 0x05, 0xb9, 0x0e, 0x36, 0x2a, 0x8b, 0xb9};
+    static const uint8_t m55[16] = {0x76, 0x6f, 0x70, 0xda, 0x28, 0x04, 0x42, 0x3d, 0x79, 0x68, 0x73, 0x0b, 0xb5, 0xda, 0xcc, 0x28};
+    static const uint8_t s120[32] = {0x17, 0x23, 0x6e, 0x54, 0x99, 0x73, 0x3a, 0x2f, 0x08, 0x88, 0xcd, 0x8a, 0x6b, 0x8d, 0x16, 0x58, 0x60, 0xbe, 0xfb, 0x89, 0xa0, 0x62, 0xe4, 0x4e, 0x84, 0x66, 0xde, 0x3f, 0x41, 0xde, 0x0f, 0x70};
+    uint8_t buf[120], d[32];
+    shr_sha256_ctx c;
+    int ok = 1;
+    kat_pattern(buf, 120, 11, 2);                      /* streaming: two blocks */
+    shr_sha256(d, buf, 120);
+    ok &= memcmp(d, s120, 32) == 0;
+    shr_sha256_init(&c);                               /* short hash from the initial state: SHA-256("abc") */
+    ok &= kat_mid16(c.h, (const uint8_t *)"abc", 3, 0, abc);
+    kat_pattern(buf, 64, 7, 1);                        /* short hash from a midstate, as SHRINCS uses it */
+    shr_sha256_update(&c, buf, 64);
+    kat_pattern(buf, 38, 13, 5);
+    ok &= kat_mid16(c.h, buf, 38, 64, m38);
+    kat_pattern(buf, 55, 3, 9);
+    ok &= kat_mid16(c.h, buf, 55, 64, m55);
+    return ok;
+}
+
+/* Fault countermeasure: the whole signature is computed twice and released only if both computations give the same
+ * bytes. A transient fault in either computation (a glitched hash, a flipped register) then gives an error instead
+ * of a signature whose one-time keys signed a wrong value. Only digests of the two results are kept, so no second
+ * signature buffer is needed. A known-answer test of the hash before and after (shrincs_hash_selftest) catches a
+ * hash that is permanently wrong, which both computations would repeat identically. */
+int shrincs_sign_checked(uint8_t *sig, size_t *siglen, const uint8_t *msg, size_t msglen, const uint8_t *ctx,
+                         size_t ctxlen, const uint8_t seckey[SHRINCS_SECKEY_BYTES], const uint64_t *state_ctr,
+                         const uint8_t opt_rand[16], const uint8_t *cache, size_t cachelen,
+                         const uint8_t top_cache[SHRINCS_TOP_CACHE_BYTES])
+{
+    uint8_t d1[32], d2[32];
+    size_t len1;
+    int r;
+    *siglen = 0;
+    if (!shrincs_hash_selftest()) return SHRINCS_ERR_FAULT;
+    r = shrincs_sign_caches(sig, siglen, msg, msglen, ctx, ctxlen, seckey, state_ctr, opt_rand, cache, cachelen,
+                                top_cache);
+    if (r != SHRINCS_OK) return r;
+    len1 = *siglen;
+    shr_sha256(d1, sig, len1);
+    r = shrincs_sign_caches(sig, siglen, msg, msglen, ctx, ctxlen, seckey, state_ctr, opt_rand, cache, cachelen,
+                            top_cache);
+    if (r == SHRINCS_OK) shr_sha256(d2, sig, *siglen);
+    if (r != SHRINCS_OK || *siglen != len1 || memcmp(d1, d2, sizeof d1) != 0 || !shrincs_hash_selftest()) {
+        wipe(sig, SHRINCS_SIG_BYTES_MAX);
+        *siglen = 0;
+        return SHRINCS_ERR_FAULT;
+    }
+    return SHRINCS_OK;
 }
 
 int shrincs_verify(const uint8_t *msg, size_t msglen, const uint8_t *sig, size_t siglen, const uint8_t *ctx,

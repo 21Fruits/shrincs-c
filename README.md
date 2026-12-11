@@ -23,11 +23,14 @@ Please read this before using anything here.
   and the ctx length check are now covered by dedicated vectors; removing the leaf-index range check or the
   minimum/maximum signature length is still not noticed (without a hash collision neither changes a result; the
   exact length check covers the rest).
-- **The library does not verify its own signatures, does not check the integrity of the secret key and has no fault
-  countermeasures.** Since `4a01ad5` the specification requires (MUST) that a secret key is not modified between
-  key generation and signing, and fault countermeasures for stateless signing on hardware where faults are a
-  concern; the caller has to provide both. A signer should also verify every signature before releasing it (our
-  firmware does), but by the specification that does not detect a fault during stateless signing.
+- **The library does not verify its own signatures and does not check the integrity of the secret key.** Since
+  `4a01ad5` the specification requires (MUST) that a secret key is not modified between key generation and signing;
+  the caller has to provide that. Against computation faults, which the specification also requires on hardware
+  where faults are a concern, `shrincs_sign_checked` computes each signature twice (see
+  [Fault countermeasure](#fault-countermeasure-checked-signing)) and checks the hash against known answers before
+  and after; a fault that repeats identically in both computations and spares the known-answer blocks is not
+  detected. A signer should also verify every signature before releasing it (our firmware
+  does), but by the specification that alone does not detect a fault during stateless signing.
 - **Constant time and side channels are not analysed.** Chain lengths depend on public values only. The SHA-256
   implementation and the memory access patterns have not been evaluated; power analysis and fault injection are out
   of scope here.
@@ -78,6 +81,9 @@ int shrincs_sign_cached(/* as shrincs_sign */ ..., const uint8_t *cache, size_t 
 int shrincs_top_cache_build(uint8_t cache[16352], const uint8_t seckey[82]);
 int shrincs_top_cache_check(const uint8_t cache[16352], const uint8_t pubkey[48]);
 int shrincs_sign_caches(/* as shrincs_sign_cached */ ..., const uint8_t top_cache[16352]);
+
+/* fault countermeasure: signs twice, returns the signature only if both agree (see below) */
+int shrincs_sign_checked(/* as shrincs_sign_caches */ ...);   /* SHRINCS_ERR_FAULT (-5) if they differ */
 ```
 
 Sizes: public key 48 bytes, secret key 82 bytes, stateful signature 548 to 4619 bytes, stateless signature 5777 bytes.
@@ -119,12 +125,13 @@ What `make test` checks, with values that do not come from this code:
    defects we found in a review of our own code on 2026-12-09 (undefined behaviour, and a read outside the cache
    buffer); the tests did not exercise either before.
 
-`.github/workflows/test.yml` is set up to run `make test`, `make test-asan`, `make test-generic` and a short fuzzing
-run on every push.
+`.github/workflows/test.yml` is set up to run `make test`, `make test-asan`, `make test-generic`, `make test-fault`
+and a short fuzzing run on every push.
 
-Result on 2026-12-10, after moving to upstream commit `4a01ad5`: **884 of 884 checks passed**, with `-O2`, with
-AddressSanitizer/UBSan and with the generic hash path. (The count fell from 898 because the depth-0 vector was
-removed; depth 0 is now a rejection test.) The compiler ran with
+Result on 2026-12-11, after moving to upstream commit `4a01ad5` and adding checked signing with the hash
+self-test: **895 of 895 checks passed**, with `-O2`, with AddressSanitizer/UBSan and with the generic hash path;
+`make test-fault`: 981 of 981.
+(The count fell from 898 because the depth-0 vector was removed; depth 0 is now a rejection test.) The compiler ran with
 `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror`.
 
 **Fuzzing** (`fuzz/`): verification on arbitrary input, sign/verify round trips with eight tree shapes (each signature
@@ -166,6 +173,7 @@ Counted in SHA-256 compressions, which do not depend on the machine:
 | Stateless sign | ≈ 1 707 500 |
 | Stateless sign with the top tree cache | ≈ 1 415 700 (17 % less); building the cache once: ≈ 292 400 |
 | Verify, stateful / stateless | ≈ 255 to 510 / ≈ 1 400 to 1 750 |
+| Checked sign (`shrincs_sign_checked`) | twice the sign above, plus two SHA-256 of the signature (≤ 92 each) and two hash self-tests (7 each) |
 
 The counts without cache agree with those in the specification (e.g. 16 510 and 1 707 229 on average). Times on the
 ESP32-P4 are in [firmware/esp32p4](firmware/esp32p4/README.md#results).
@@ -214,8 +222,51 @@ key; `shrincs_sign_caches` then reads the path. The signatures are byte-identica
   pays off from the second stateless signature on (key generation computes the same nodes; handing them out there
   would make the cache free, which is not implemented). The gain is modest: the stateless path stays slow. Caching the
   next layer as well would need 512 such trees (about 8 MB). The idea is the usual one from SPHINCS+
-  implementations, not new. The firmware's measurement program covers it, on the board as well (3.66 s instead of
-  4.37 s per stateless signature on the ESP32-P4); the store-then-sign program does not use it.
+  implementations, not new. The firmware's measurement program covers it, on the board as well (3.42 s instead of
+  4.11 s per stateless signature on the ESP32-P4, `-O2`, SHA peripheral); the store-then-sign program does not use it.
+
+## Fault countermeasure (checked signing)
+
+A fault during stateless signing, such as a glitched hash or a flipped register, can make a one-time key of the
+hypertree sign a wrong value. The specification (since `4a01ad5`) notes that such a signature can still verify and
+requires countermeasures on hardware where faults are a concern. `shrincs_sign_checked` computes the whole signature
+twice and returns it only if both computations give the same bytes; otherwise it wipes the buffer and returns
+`SHRINCS_ERR_FAULT`. It keeps only a SHA-256 of the first result, so no second 5777-byte buffer is needed.
+
+`make test-fault` builds the library with a test-only hook (`SHRINCS_FAULT_TEST`) that flips one bit in the output
+of the n-th tweakable hash, at a random point of the first or the second computation. Our run on 2026-12-10, with
+`SHRINCS_FAULT_SAMPLES=200,1000`:
+
+| Signature | Injected faults | Caught by the check | Same fault without the check |
+|---|---|---|---|
+| Stateless (1 684 466 tweakable hashes per signing) | 200 | 200 | of 102 faults: 84 gave a **different signature that still verifies**, 18 an invalid one |
+| Stateful, BXMSS depth 3 (3 867 per signing) | 1000 | 1000 | of 498 faults: all 498 gave an invalid signature |
+
+The control shows the risk the specification describes: most single faults during stateless signing yield a valid
+signature with different bytes, which verifying before release does not catch. On the stateful path every fault in
+our sample gave an invalid signature, so verifying before release catches it there.
+
+- **For:** simple, covers every transient fault in either computation, also on the stateful path, and needs no
+  extra memory.
+- **Against:** twice the time. Measured on the ESP32-P4 (2026-12-10, `-O2`, SHA peripheral, median of 5 runs with
+  random messages; [details](firmware/esp32p4/README.md#checked-signing-on-a-board)): stateless 8.20 s instead of
+  4.10 s, with the top tree cache 6.84 s instead of 3.42 s, stateful with the node cache 1.5 ms instead of 0.7 ms.
+  Every checked signature was byte-identical to the plain one and verified. A fault that repeats identically in both
+  computations, such as a permanent defect of the hash hardware, would pass the comparison. Against that,
+  `shrincs_hash_selftest` checks the installed hash, including a platform's hardware hook, against known answers
+  from Python's `hashlib` before and after (7 compressions); `make test` installs a permanently wrong short hash and
+  checks that both computations agree on it and that the checked call refuses. The known answers cover only a few
+  blocks: a defect that hits only some inputs can pass them. Computing the second time with a different SHA-256
+  implementation would cover that too but is slow on the same chip (16.0 s for the plain stateless signature with
+  software SHA-256, 13.3 s with the top tree cache, so about 20 s for such a check) and is not implemented. The hook flips one bit of one hash output; it does not model faults in control flow
+  or in the comparison itself.
+- **On the device (2026-12-11):** with the known-answer test before and after, the checked signature still takes
+  8.20 s stateless and 6.84 s with the top tree cache; one test takes 28 µs with the SHA peripheral. An experiment in
+  the firmware ran the two computations on the P4's two cores at once: sharing the SHA peripheral under a lock it
+  took 7.64 s instead of 8.20 s, with the second core on software SHA-256 16.1 s
+  ([details](firmware/esp32p4/README.md#two-cores-experiment-in-the-measurement-program)). Computing both at the
+  same time also brings them close in time, which a fault hitting both cores at once could exploit; the library
+  stays sequential.
 
 ## State
 

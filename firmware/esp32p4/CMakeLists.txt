@@ -1,5 +1,7 @@
 # shrincs-c test firmware for the ESP32-P4 (README.md in this folder). ESP-IDF v6.1.1.
 #   idf.py set-target esp32p4 && idf.py build
+#   idf.py -B build-checked -DSDKCONFIG=build-checked/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.o2"
+#          -DSHRINCS_FW_MODE=checked build                               cost of shrincs_sign_checked, -O2
 #   idf.py -B build-tearing -DSHRINCS_FW_MODE=tearing build              store-then-sign against a counter (emulator)
 #   idf.py -B build-wrong -DSHRINCS_FW_MODE=tearing_wrong_order build    negative control: forbidden order
 #   idf.py -B build-nohwm -DSHRINCS_FW_MODE=tearing_no_hwm build         negative control: no high-water mark
@@ -25,6 +27,8 @@ if(SHRINCS_FW_REPEAT)
 endif()
 if(SHRINCS_FW_MODE STREQUAL "measure")
     idf_build_set_property(COMPILE_DEFINITIONS "SHRINCS_FW_MEASURE=1" APPEND)
+elseif(SHRINCS_FW_MODE STREQUAL "checked")
+    idf_build_set_property(COMPILE_DEFINITIONS "SHRINCS_FW_CHECKED=1" APPEND)
 elseif(SHRINCS_FW_MODE STREQUAL "tearing")
     idf_build_set_property(COMPILE_DEFINITIONS "SHRINCS_FW_TEARING=1" APPEND)
 elseif(SHRINCS_FW_MODE STREQUAL "tearing_wrong_order")
@@ -34,6 +38,6 @@ elseif(SHRINCS_FW_MODE STREQUAL "tearing_no_hwm")
     idf_build_set_property(COMPILE_DEFINITIONS "SHRINCS_FW_TEARING=1" APPEND)
     idf_build_set_property(COMPILE_DEFINITIONS "SHRINCS_FW_NO_HWM=1" APPEND)
 else()
-    message(FATAL_ERROR "SHRINCS_FW_MODE must be measure, tearing, tearing_wrong_order or tearing_no_hwm")
+    message(FATAL_ERROR "SHRINCS_FW_MODE must be measure, checked, tearing, tearing_wrong_order or tearing_no_hwm")
 endif()
 project(shrincs_fw)

@@ -1,9 +1,10 @@
 /*
- * shrincs-c test firmware for the ESP32-P4 (README.md in this folder). One of two programs, chosen at build time:
+ * shrincs-c test firmware for the ESP32-P4 (README.md in this folder). One of three programs, chosen at build time:
  *   measure  (measure.c)  keygen, sign and verify against the reference vectors, timed, with software SHA-256 and
  *                         with the SHA peripheral; prints lines starting with "SHRINCS ".
  *   tearing  (tearing.c)  store-then-sign against a monotonic counter on I2C, for the power-cut test in the
  *                         emulator; prints lines starting with "SHRINCS st ".
+ *   checked  (checked.c)  cost of shrincs_sign_checked against the plain signature; lines "SHRINCS ck ".
  * Test keys only. Lab use only; this is not a signing device.
  * Copyright (c) 2026 21 Fruits. MIT License.
  */
@@ -13,6 +14,7 @@
 
 void measure_task(void *arg);
 void tearing_task(void *arg);
+void checked_task(void *arg);   /* checked.c, only with -DSHRINCS_FW_MODE=checked */
 
 void app_main(void)
 {
@@ -21,6 +23,8 @@ void app_main(void)
     esp_task_wdt_deinit();
 #if SHRINCS_FW_MEASURE
     xTaskCreate(measure_task, "measure", 16 * 1024, NULL, 5, NULL);
+#elif SHRINCS_FW_CHECKED
+    xTaskCreate(checked_task, "checked", 16 * 1024, NULL, 5, NULL);
 #else
     xTaskCreate(tearing_task, "tearing", 16 * 1024, NULL, 5, NULL);
 #endif

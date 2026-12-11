@@ -34,6 +34,7 @@ extern "C" {
 #define SHRINCS_ERR_GRIND         -2   /* no WOTS+C counter found (practically impossible) */
 #define SHRINCS_ERR_ARG           -3   /* ctx longer than 255 bytes */
 #define SHRINCS_ERR_CACHE         -4   /* node cache of the wrong size, or not matching the key */
+#define SHRINCS_ERR_FAULT         -5   /* shrincs_sign_checked: the two computations differ */
 
 #define SHRINCS_CACHE_MAX_BXMSS_DEPTH 16   /* the node cache of BXMSS 16 is 2 MB */
 
@@ -91,6 +92,28 @@ int shrincs_sign_caches(uint8_t *sig, size_t *siglen, const uint8_t *msg, size_t
                         size_t ctxlen, const uint8_t seckey[SHRINCS_SECKEY_BYTES], const uint64_t *state_ctr,
                         const uint8_t opt_rand[16], const uint8_t *cache, size_t cachelen,
                         const uint8_t top_cache[SHRINCS_TOP_CACHE_BYTES]);
+
+/* As shrincs_sign_caches, but computes the signature twice and returns it only if both computations agree, else
+ * SHRINCS_ERR_FAULT with siglen 0 and sig wiped (SHRINCS_SIG_BYTES_MAX bytes). This is a countermeasure against
+ * computation faults, which the specification requires on hardware where faults are a concern: a fault during
+ * stateless signing can make a one-time key sign a wrong value, and that signature still verifies. Costs about twice
+ * the time of shrincs_sign_caches. Before and after, shrincs_hash_selftest checks the installed hash against known
+ * answers, which catches a permanently wrong hash that both computations would repeat. A fault that repeats
+ * identically in both computations and spares the known-answer blocks is not detected. The stateful counter is used
+ * once: both computations use the same state_ctr, which gives the same signature. */
+int shrincs_sign_checked(uint8_t *sig, size_t *siglen, const uint8_t *msg, size_t msglen, const uint8_t *ctx,
+                         size_t ctxlen, const uint8_t seckey[SHRINCS_SECKEY_BYTES], const uint64_t *state_ctr,
+                         const uint8_t opt_rand[16], const uint8_t *cache, size_t cachelen,
+                         const uint8_t top_cache[SHRINCS_TOP_CACHE_BYTES]);
+
+/* Known-answer test of the installed SHA-256 paths (streaming hash and short hash from a midstate, i.e. also a
+ * platform's hardware hook). 1 if every answer is right, else 0. 7 compressions. */
+int shrincs_hash_selftest(void);
+
+#ifdef SHRINCS_FAULT_TEST
+void shrincs_fault_arm(unsigned long n);       /* test builds only: corrupt the n-th tweakable hash (0: none) */
+unsigned long shrincs_fault_calls(void);       /* tweakable hashes since the last shrincs_fault_arm */
+#endif
 
 /* Returns 1 for a valid signature, 0 otherwise. */
 int shrincs_verify(const uint8_t *msg, size_t msglen, const uint8_t *sig, size_t siglen, const uint8_t *ctx,

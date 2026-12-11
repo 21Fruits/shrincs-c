@@ -19,6 +19,7 @@
  * output bytes as they are.
  * Copyright (c) 2026 21 Fruits. MIT License.
  */
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include "hal/sha_ll.h"
@@ -49,32 +50,41 @@ static void compress_hw(uint32_t h[8], const uint8_t blk[64])
 static uint32_t mid_host[8], mid_dev[8];
 static int mid_known;
 
+/* Kept lean on purpose (measured on the chip, docs of the internal repo: about a quarter of the time per hash went to
+ * bookkeeping here): branch-free midstate check, register writes through plain volatile stores, the digest read
+ * straight into out when out is word-aligned, so no stack copy needs wiping. */
 static void mid16_hw(uint8_t out[16], const uint32_t mid[8], const uint8_t blk[64])
 {
-    uint32_t d[4];
-    if (!mid_known || memcmp(mid, mid_host, sizeof mid_host)) {
+    uint32_t diff = (mid[0] ^ mid_host[0]) | (mid[1] ^ mid_host[1]) | (mid[2] ^ mid_host[2]) | (mid[3] ^ mid_host[3])
+                  | (mid[4] ^ mid_host[4]) | (mid[5] ^ mid_host[5]) | (mid[6] ^ mid_host[6]) | (mid[7] ^ mid_host[7]);
+    if (__builtin_expect(diff != 0 || !mid_known, 0)) {
         memcpy(mid_host, mid, sizeof mid_host);
         for (int i = 0; i < 8; i++) mid_dev[i] = __builtin_bswap32(mid[i]);
         mid_known = 1;
     }
-    sha_ll_write_digest(SHA2_256, mid_dev, 8);
-    const uint32_t *w = (const uint32_t *)blk;   /* blk is aligned for 32-bit access (sha256.h) */
+    volatile uint32_t *hreg = (volatile uint32_t *)SHA_H_MEM;
     volatile uint32_t *m = (volatile uint32_t *)SHA_M_MEM;
-    if (!txt_known) {
-        sha_ll_fill_text_block(blk, 16);
-        memcpy(txt, w, sizeof txt);
+    for (int i = 0; i < 8; i++) hreg[i] = mid_dev[i];
+    const uint32_t *w = (const uint32_t *)blk;   /* blk is aligned for 32-bit access (sha256.h) */
+    if (__builtin_expect(!txt_known, 0)) {
+        for (int i = 0; i < 16; i++) { m[i] = w[i]; txt[i] = w[i]; }
         txt_known = 1;
     } else {
-        for (int i = 0; i < 16; i++)
-            if (w[i] != txt[i]) { m[i] = w[i]; txt[i] = w[i]; }
+        for (int i = 0; i < 16; i++) {
+            uint32_t x = w[i];
+            if (x != txt[i]) { m[i] = x; txt[i] = x; }
+        }
     }
     sha_ll_continue_block(SHA2_256);
     while (sha_ll_busy()) { }
-    sha_ll_read_digest(SHA2_256, d, 4);
-    if (!(d[0] | d[1] | d[2] | d[3])) abort();   /* as ESP-IDF's HAL: an all-zero state means the engine did not run */
-    memcpy(out, d, 16);
-    volatile uint32_t *v = d;                    /* the digest may be secret */
-    v[0] = 0; v[1] = 0; v[2] = 0; v[3] = 0;
+    uint32_t d0 = hreg[0], d1 = hreg[1], d2 = hreg[2], d3 = hreg[3];
+    if (!(d0 | d1 | d2 | d3)) abort();           /* as ESP-IDF's HAL: an all-zero state means the engine did not run */
+    if (((uintptr_t)out & 3) == 0) {
+        uint32_t *o = (uint32_t *)out;
+        o[0] = d0; o[1] = d1; o[2] = d2; o[3] = d3;
+    } else {
+        memcpy(out, &d0, 4); memcpy(out + 4, &d1, 4); memcpy(out + 8, &d2, 4); memcpy(out + 12, &d3, 4);
+    }
 }
 
 void sha_hw_start(void)

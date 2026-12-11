@@ -18,6 +18,8 @@ jobs:
         run: make test-asan
       - name: Test with the one-block hash path switched off
         run: make test-generic
+      - name: Fault injection against the checked signing call
+        run: make test-fault
       - name: Fuzz smoke test (60 s per target, clang)
         run: |
           sudo apt-get update -q && sudo apt-get install -y -q clang libclang-rt-18-dev libssl-dev

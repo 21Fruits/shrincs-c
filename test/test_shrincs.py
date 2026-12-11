@@ -215,6 +215,71 @@ def test_calls(cli, keys):
         check(cli.run("signc0", odd, "0") == "ERR -4", "cache of length 0 accepted, structure " + structure)
 
 
+def test_checked(cli, keys):
+    """shrincs_sign_checked gives the same bytes as shrincs_sign. In a fault-test build (SHRINCS_FAULT_TEST) one
+    tweakable hash at a time is corrupted: the checked call must then return ERR -5 or the correct signature, never
+    other bytes. The plain call is run with the same faults as a control."""
+    with open(os.path.join(VEC, "extra.json"), encoding="utf-8") as f:
+        data = json.load(f)
+    def args(s):
+        k = keys[s["key"]]
+        ctr = "-" if s["state_ctr"] is None else str(s["state_ctr"])
+        return k, [k["seckey"], s["message"], s["ctx"], s["opt_rand"] or "", ctr]
+    stateless = next(s for s in data["signatures"] if s["signature"].startswith("ff") and s["key"] == "extra-u3")
+    stateful = next(s for s in data["signatures"] if not s["signature"].startswith("ff") and s["key"] == "extra-b3")
+    for s in (stateless, stateful):
+        _, a = args(s)
+        check(cli.run("signchk", *a) == s["signature"], "checked signing, %s ctr %s" % (s["key"], s["state_ctr"]))
+        check(cli.run("signchkt", *a) == s["signature"],
+              "checked signing with top tree cache, %s ctr %s" % (s["key"], s["state_ctr"]))
+    # A permanently wrong hash: both computations repeat it, so only the known-answer test notices it.
+    check(cli.run("selftest") == "1", "hash self-test fails on a correct hash")
+    _, a = args(stateful)
+    check(cli.run("faultsha", "1") == "1", "faultsha command")
+    check(cli.run("selftest") == "0", "hash self-test passes a defective hash")
+    first, second = cli.run("sign", *a), cli.run("sign", *a)
+    # Both computations agree (on wrong bytes; with SHRINCS_GENERIC_THASH signing does not use the short hash).
+    check(first == second, "defective hash: two plain computations should agree")
+    for s in (stateful, stateless):
+        check(cli.run("signchk", *args(s)[1]) == "ERR -5", "checked signing with a defective hash, %s" % s["key"])
+    cli.run("faultsha", "0")
+    check(cli.run("selftest") == "1" and cli.run("signchk", *a) == stateful["signature"], "hash restored")
+    if cli.run("faultarm", "0") != "1":
+        return
+    rnd = random.Random(144)
+    n_sl, n_sf = (int(x) for x in os.environ.get("SHRINCS_FAULT_SAMPLES", "24,60").split(","))
+    for s, samples in ((stateless, n_sl), (stateful, n_sf)):
+        k, a = args(s)
+        cli.run("faultarm", "0")
+        cli.run("sign", *a)
+        calls = int(cli.run("faultcalls"))
+        caught = harmless = dangerous = invalid = 0
+        for _ in range(samples):
+            n = rnd.randrange(1, 2 * calls + 1)          # a fault in the first or in the second computation
+            cli.run("faultarm", str(n))
+            out = cli.run("signchk", *a)
+            check(out == "ERR -5" or out == s["signature"],
+                  "checked signing released other bytes, fault at %d, %s" % (n, s["key"]))
+            caught += out == "ERR -5"
+            if n <= calls:                               # control: the same fault in a plain signing call
+                cli.run("faultarm", str(n))
+                plain = cli.run("sign", *a)
+                cli.run("faultarm", "0")
+                if plain == s["signature"]:
+                    harmless += 1
+                elif cli.verify(k["pubkey"], s["message"], s["ctx"], plain):
+                    dangerous += 1
+                else:
+                    invalid += 1
+        cli.run("faultarm", "0")
+        check(caught > 0, "no injected fault caught, %s" % s["key"])
+        print("fault test %s ctr %s: %d tweakable hashes per signing; %d faults, %d caught by the check; "
+              "control without check (%d faults in the first computation): %d gave a different signature that still "
+              "verifies, %d an invalid one, %d had no effect"
+              % (s["key"], s["state_ctr"], calls, samples, caught, dangerous + invalid + harmless, dangerous,
+                 invalid, harmless))
+
+
 def main():
     cli = Cli(sys.argv[1])
     test_sha256(cli)
@@ -222,6 +287,7 @@ def main():
     keys = test_extra(cli)
     test_calls(cli, keys)
     test_sumcheck(cli)
+    test_checked(cli, keys)
     print("RESULT: %d passed, %d failed" % (passed, failed))
     sys.exit(1 if failed else 0)
 

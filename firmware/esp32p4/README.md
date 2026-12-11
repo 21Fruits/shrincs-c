@@ -25,6 +25,8 @@ idf.py -B build-o2 -DSDKCONFIG=build-o2/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfi
                                                      # measure, compiled with -O2
 idf.py -B build-generic -DSDKCONFIG=build-generic/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.o2" -DSHRINCS_FW_GENERIC=1 build
                                                      # measure, -O2, comparison build (general hash path, below)
+idf.py -B build-checked -DSDKCONFIG=build-checked/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.o2" -DSHRINCS_FW_MODE=checked build
+                                                     # cost of shrincs_sign_checked, -O2 (checked.c, below)
 idf.py -B build-tearing -DSHRINCS_FW_MODE=tearing build
 idf.py -B build-wrong   -DSHRINCS_FW_MODE=tearing_wrong_order build   # negative control: sign before incrementing
 idf.py -B build-nohwm   -DSHRINCS_FW_MODE=tearing_no_hwm build        # negative control: no high-water mark
@@ -202,77 +204,149 @@ Measured on 2026-12-10 on a Waveshare ESP32-P4-Pico, chip revision v3.2, 400 MHz
 `esp-15.2.0_20251204`), project `-O2` (the hash code is always built with `-O3` and runs from internal RAM), FreeRTOS
 end-of-stack watchpoint off. Times from `esp_timer`, in µs. The device reported 0 errors: every key and signature
 matched the authors' reference, every altered copy was rejected. With the default `-Og` the stateless signature takes
-4.44 s instead of 4.37 s on the SHA peripheral. The comparison build with the general hash path
-(`SHRINCS_FW_GENERIC=1`, also `-O2`) takes 9.52 s.
+4.13 s instead of 4.11 s on the SHA peripheral. The comparison build with the general hash path
+(`SHRINCS_FW_GENERIC=1`, also `-O2`) takes 9.58 s.
+
+These numbers are from the firmware with the leaner short-hash hook in `sha_hw.c` (the same day, later). The first
+board run, which our forum posts of 2026-12-10 quote, measured the earlier hook: 4.37 s stateless, 41.3 ms stateful
+without and 0.93 ms with the node cache (all `-O2`, SHA peripheral). A cycle count showed about a quarter of the time
+per hash in that hook's bookkeeping; the leaner version saves about 6 %. Signatures and compression counts are the
+same.
 
 | Operation | Bytes | µs, software SHA-256 | µs, SHA peripheral | SHA-256 compressions |
 |---|---|---|---|---|
-| keygen authors-uxmss-5 | – | 2 766 450 | 738 877 | 295 483 |
-| keygen p4-u31 | – | 2 891 860 | 772 597 | 309 055 |
-| keygen p4-b10 | – | 7 731 302 | 2 070 924 | 826 879 |
-| sign authors-1-uxmss6-leaf0 | 548 | 32 269 | 8 727 | 3 443 |
-| verify authors-1-uxmss6-leaf0 | | 2 406 | 664 | 256 |
-| build node cache authors-1-uxmss6-leaf0 | 192 | 34 171 | 9 179 | 3 654 |
-| sign authors-1-uxmss6-leaf0 with node cache | 548 | 2 971 | 830 | 312 |
-| sign authors-3-bxmss5-leaf22 | 612 | 154 001 | 41 388 | 16 468 |
-| verify authors-3-bxmss5-leaf22 | | 2 439 | 675 | 260 |
-| build node cache authors-3-bxmss5-leaf22 | 992 | 156 235 | 41 838 | 16 704 |
-| sign authors-3-bxmss5-leaf22 with node cache | 612 | 2 753 | 760 | 291 |
-| sign authors-4-stateless | 5777 | 16 012 592 | 4 359 511 | 1 707 517 |
-| verify authors-4-stateless | | 15 773 | 4 376 | 1 683 |
-| build top tree cache authors-4-stateless | 16352 | 2 729 753 | 731 105 | 292 352 |
-| sign authors-4-stateless with top tree cache | 5777 | 13 274 029 | 3 631 815 | 1 415 745 |
-| sign authors-6-uxmss255-leaf254 | 4619 | 1 246 178 | 333 460 | 133 202 |
-| verify authors-6-uxmss255-leaf254 | | 4 792 | 1 390 | 510 |
-| build node cache authors-6-uxmss255-leaf254 | 8160 | 1 249 002 | 337 137 | 133 632 |
-| sign authors-6-uxmss255-leaf254 with node cache | 4619 | 3 356 | 971 | 347 |
-| sign measure-u31-leaf0 | 548 | 153 950 | 41 600 | 16 466 |
-| verify measure-u31-leaf0 | | 2 413 | 673 | 257 |
-| build node cache measure-u31-leaf0 | 992 | 156 252 | 42 219 | 16 704 |
-| sign measure-u31-leaf0 with node cache | 548 | 2 689 | 754 | 285 |
-| sign measure-u31-leaf31 | 1031 | 154 479 | 41 590 | 16 493 |
-| verify measure-u31-leaf31 | | 2 700 | 764 | 287 |
-| build node cache measure-u31-leaf31 | 992 | 156 166 | 42 163 | 16 704 |
-| sign measure-u31-leaf31 with node cache | 1031 | 3 280 | 949 | 342 |
-| sign measure-u31-stateless | 5777 | 16 011 613 | 4 409 582 | 1 707 518 |
-| verify measure-u31-stateless | | 13 248 | 3 720 | 1 413 |
-| build top tree cache measure-u31-stateless | 16352 | 2 731 326 | 732 046 | 292 352 |
-| sign measure-u31-stateless with top tree cache | 5777 | 13 276 354 | 3 658 194 | 1 415 746 |
-| sign measure-b10-leaf0 | 693 | 4 993 898 | 1 350 669 | 534 316 |
-| verify measure-b10-leaf0 | | 2 501 | 702 | 266 |
-| build node cache measure-b10-leaf0 | 32736 | 4 995 660 | 1 352 026 | 534 528 |
-| sign measure-b10-leaf0 with node cache | 693 | 3 056 | 874 | 320 |
+| keygen authors-uxmss-5 | – | 2 765 888 | 695 630 | 295 483 |
+| keygen p4-u31 | – | 2 893 963 | 723 850 | 309 055 |
+| keygen p4-b10 | – | 7 739 492 | 1 942 917 | 826 879 |
+| sign authors-1-uxmss6-leaf0 | 548 | 32 272 | 8 139 | 3 443 |
+| verify authors-1-uxmss6-leaf0 | | 2 406 | 623 | 256 |
+| build node cache authors-1-uxmss6-leaf0 | 192 | 34 157 | 8 587 | 3 654 |
+| sign authors-1-uxmss6-leaf0 with node cache | 548 | 2 970 | 777 | 312 |
+| sign authors-3-bxmss5-leaf22 | 612 | 154 047 | 38 794 | 16 468 |
+| verify authors-3-bxmss5-leaf22 | | 2 437 | 634 | 260 |
+| build node cache authors-3-bxmss5-leaf22 | 992 | 156 343 | 39 750 | 16 704 |
+| sign authors-3-bxmss5-leaf22 with node cache | 612 | 2 747 | 716 | 291 |
+| sign authors-4-stateless | 5777 | 16 017 090 | 4 105 072 | 1 707 517 |
+| verify authors-4-stateless | | 15 787 | 4 093 | 1 683 |
+| build top tree cache authors-4-stateless | 16352 | 2 730 908 | 677 875 | 292 352 |
+| sign authors-4-stateless with top tree cache | 5777 | 13 285 740 | 3 420 777 | 1 415 745 |
+| sign authors-6-uxmss255-leaf254 | 4619 | 1 246 781 | 313 046 | 133 202 |
+| verify authors-6-uxmss255-leaf254 | | 4 802 | 1 326 | 510 |
+| build node cache authors-6-uxmss255-leaf254 | 8160 | 1 252 273 | 313 644 | 133 632 |
+| sign authors-6-uxmss255-leaf254 with node cache | 4619 | 3 352 | 905 | 347 |
+| sign measure-u31-leaf0 | 548 | 154 031 | 38 887 | 16 466 |
+| verify measure-u31-leaf0 | | 2 408 | 627 | 257 |
+| build node cache measure-u31-leaf0 | 992 | 156 204 | 39 827 | 16 704 |
+| sign measure-u31-leaf0 with node cache | 548 | 2 689 | 715 | 285 |
+| sign measure-u31-leaf31 | 1031 | 154 456 | 39 118 | 16 493 |
+| verify measure-u31-leaf31 | | 2 698 | 706 | 287 |
+| build node cache measure-u31-leaf31 | 992 | 156 214 | 39 183 | 16 704 |
+| sign measure-u31-leaf31 with node cache | 1031 | 3 284 | 881 | 342 |
+| sign measure-u31-stateless | 5777 | 16 007 416 | 4 103 980 | 1 707 518 |
+| verify measure-u31-stateless | | 13 239 | 3 495 | 1 413 |
+| build top tree cache measure-u31-stateless | 16352 | 2 729 403 | 678 208 | 292 352 |
+| sign measure-u31-stateless with top tree cache | 5777 | 13 276 268 | 3 422 802 | 1 415 746 |
+| sign measure-b10-leaf0 | 693 | 5 003 000 | 1 255 760 | 534 316 |
+| verify measure-b10-leaf0 | | 2 500 | 657 | 266 |
+| build node cache measure-b10-leaf0 | 32736 | 4 998 890 | 1 257 146 | 534 528 |
+| sign measure-b10-leaf0 with node cache | 693 | 3 063 | 814 | 320 |
 
 Spread over 5 runs with random messages, µs as min / median / max:
 
 | Operation | software SHA-256 | SHA peripheral | SHA-256 compressions, median |
 |---|---|---|---|
-| sign authors-1-uxmss6-leaf0 | 32 233 / 33 442 / 34 843 | 8 696 / 8 997 / 9 467 | 3 560 |
-| cached authors-1-uxmss6-leaf0 | 2 935 / 4 160 / 5 568 | 799 / 1 101 / 1 571 | 429 |
-| verify authors-1-uxmss6-leaf0 | 2 403 / 2 407 / 2 415 | 662 / 665 / 669 | 256 |
-| sign authors-3-bxmss5-leaf22 | 153 915 / 154 377 / 156 611 | 41 248 / 41 275 / 41 641 | 16 505 |
-| cached authors-3-bxmss5-leaf22 | 2 696 / 3 127 / 5 269 | 785 / 897 / 1 259 | 328 |
-| verify authors-3-bxmss5-leaf22 | 2 437 / 2 440 / 2 443 | 670 / 676 / 677 | 260 |
-| sign authors-4-stateless | 16 002 128 / 16 007 459 / 16 013 246 | 4 366 389 / 4 367 880 / 4 376 963 | 1 707 518 |
-| topcached authors-4-stateless | 13 272 509 / 13 281 460 / 13 289 974 | 3 634 218 / 3 636 049 / 3 646 191 | 1 415 746 |
-| verify authors-4-stateless | 14 365 / 14 647 / 15 630 | 3 746 / 4 002 / 4 158 | 1 563 |
-| sign authors-6-uxmss255-leaf254 | 1 245 690 / 1 246 952 / 1 247 687 | 334 405 / 334 432 / 335 085 | 133 238 |
-| cached authors-6-uxmss255-leaf254 | 2 815 / 3 720 / 5 267 | 783 / 793 / 1 481 | 383 |
-| verify authors-6-uxmss255-leaf254 | 4 792 / 4 798 / 4 806 | 1 405 / 1 410 / 1 410 | 510 |
-| sign measure-u31-leaf0 | 154 067 / 154 986 / 155 883 | 41 153 / 41 298 / 41 489 | 16 569 |
-| cached measure-u31-leaf0 | 2 821 / 3 742 / 4 610 | 777 / 929 / 1 108 | 388 |
-| verify measure-u31-leaf0 | 2 408 / 2 409 / 2 415 | 662 / 667 / 668 | 257 |
-| sign measure-u31-leaf31 | 153 926 / 153 933 / 154 248 | 41 130 / 41 162 / 41 361 | 16 460 |
-| cached measure-u31-leaf31 | 2 883 / 2 943 / 3 258 | 825 / 845 / 1 062 | 309 |
-| verify measure-u31-leaf31 | 2 697 / 2 697 / 2 698 | 757 / 757 / 757 | 287 |
-| sign measure-u31-stateless | 16 002 393 / 16 006 407 / 16 016 433 | 4 366 585 / 4 367 258 / 4 368 917 | 1 707 518 |
-| topcached measure-u31-stateless | 13 273 365 / 13 277 673 / 13 284 863 | 3 628 570 / 3 628 729 / 3 629 352 | 1 415 746 |
-| verify measure-u31-stateless | 13 802 / 14 928 / 15 223 | 3 980 / 4 278 / 4 495 | 1 593 |
-| sign measure-b10-leaf0 | 4 993 751 / 4 998 983 / 5 004 167 | 1 340 272 / 1 340 565 / 1 342 078 | 534 318 |
-| cached measure-b10-leaf0 | 2 978 / 3 076 / 3 502 | 783 / 850 / 1 143 | 322 |
-| verify measure-b10-leaf0 | 2 495 / 2 499 / 2 505 | 690 / 695 / 696 | 266 |
+| sign authors-1-uxmss6-leaf0 | 32 012 / 32 443 / 33 513 | 8 043 / 8 208 / 8 428 | 3 460 |
+| cached authors-1-uxmss6-leaf0 | 2 707 / 3 139 / 4 224 | 735 / 896 / 1 120 | 329 |
+| verify authors-1-uxmss6-leaf0 | 2 401 / 2 405 / 2 418 | 619 / 622 / 624 | 256 |
+| sign authors-3-bxmss5-leaf22 | 154 358 / 154 594 / 155 248 | 38 764 / 38 861 / 39 448 | 16 492 |
+| cached authors-3-bxmss5-leaf22 | 2 980 / 2 997 / 3 798 | 694 / 866 / 1 389 | 315 |
+| verify authors-3-bxmss5-leaf22 | 2 437 / 2 441 / 2 444 | 628 / 628 / 639 | 260 |
+| sign authors-4-stateless | 16 000 557 / 16 011 084 / 16 023 833 | 4 105 197 / 4 108 712 / 4 109 924 | 1 707 518 |
+| topcached authors-4-stateless | 13 274 159 / 13 287 396 / 13 295 395 | 3 420 522 / 3 422 986 / 3 426 830 | 1 415 746 |
+| verify authors-4-stateless | 13 811 / 14 932 / 15 901 | 3 744 / 3 845 / 3 929 | 1 593 |
+| sign authors-6-uxmss255-leaf254 | 1 246 102 / 1 246 471 / 1 247 313 | 312 469 / 312 763 / 313 642 | 133 211 |
+| cached authors-6-uxmss255-leaf254 | 2 690 / 3 439 / 3 952 | 718 / 767 / 978 | 356 |
+| verify authors-6-uxmss255-leaf254 | 4 793 / 4 795 / 4 797 | 1 316 / 1 324 / 1 329 | 510 |
+| sign measure-u31-leaf0 | 153 992 / 154 455 / 155 619 | 38 830 / 38 997 / 39 474 | 16 510 |
+| cached measure-u31-leaf0 | 2 697 / 3 136 / 4 323 | 704 / 852 / 1 222 | 329 |
+| verify measure-u31-leaf0 | 2 407 / 2 412 / 2 412 | 620 / 626 / 627 | 257 |
+| sign measure-u31-leaf31 | 153 771 / 154 037 / 156 421 | 38 728 / 38 797 / 38 870 | 16 459 |
+| cached measure-u31-leaf31 | 2 686 / 2 935 / 5 303 | 708 / 788 / 881 | 308 |
+| verify measure-u31-leaf31 | 2 694 / 2 698 / 2 700 | 706 / 711 / 714 | 287 |
+| sign measure-u31-stateless | 16 000 900 / 16 006 977 / 16 029 772 | 4 105 908 / 4 108 157 / 4 112 077 | 1 707 518 |
+| topcached measure-u31-stateless | 13 282 809 / 13 293 718 / 13 295 783 | 3 421 797 / 3 423 617 / 3 424 228 | 1 415 746 |
+| verify measure-u31-stateless | 14 234 / 15 481 / 16 075 | 3 674 / 3 746 / 3 853 | 1 653 |
+| sign measure-b10-leaf0 | 4 998 359 / 4 999 447 / 5 000 202 | 1 257 267 / 1 257 383 / 1 257 761 | 534 296 |
+| cached measure-b10-leaf0 | 2 736 / 2 853 / 3 485 | 722 / 1 034 / 1 476 | 300 |
+| verify measure-b10-leaf0 | 2 494 / 2 497 / 2 500 | 648 / 652 / 657 | 266 |
 
 Clock 400 MHz, compiler -O2, hash path one-block. Heap of one stateless signature: 0 bytes internal, 28 bytes PSRAM. Stack used: 4232 of 16384 bytes.
 
 Limits: one chip, one clock, one board; other tasks and the console run in the background; no cycle counts, no
 side-channel, power or temperature evaluation.
+
+### Checked signing on a board
+
+`shrincs_sign_checked` (library README, "Fault countermeasure") against `shrincs_sign_caches` with the same message
+and `opt_rand`, program `checked` (`checked.c`). Same board and settings as above (`-O2`, SHA peripheral unless
+noted), 2026-12-10, 5 runs with random messages, µs as min / median / max:
+
+| Case | `shrincs_sign_caches` | `shrincs_sign_checked` |
+|---|---|---|
+| stateless (measure-u31) | 4 091 881 / 4 099 879 / 4 104 368 | 8 203 118 / 8 204 712 / 8 208 463 |
+| stateless with top tree cache | 3 413 714 / 3 416 419 / 3 417 328 | 6 834 890 / 6 836 138 / 6 839 093 |
+| stateful, UXMSS 31 leaf 0, node cache | 695 / 733 / 1 803 | 1 446 / 1 518 / 3 646 |
+| stateless, software SHA-256 | 16 025 143 / 16 028 730 / 16 029 615 | – |
+| stateless with top tree cache, software SHA-256 | 13 296 061 / 13 296 769 / 13 302 586 | – |
+
+- Every checked signature was byte-identical to the plain one and verified; the device reported 0 errors.
+- The checked signature takes 2.0 times as long, as expected: it computes the whole signature twice.
+- The software rows are the plain signature only. They give the time of a second computation on a different
+  SHA-256 implementation (not implemented in the library): hardware plus software would take about 20.1 s, or
+  16.7 s with the top tree cache.
+- The stateful times scatter more (the number of compressions depends on the grinding counter); one run per
+  column took about 1.8 and 3.6 ms.
+- Stack used: 3 992 of 16 384 bytes. App `shrincs_fw.bin` of `build-checked`: SHA-256
+  `9cd8bb9638b29db39875aa57c70943c35e09e0d0a7b78671a4fea9328b0f9c79`.
+
+**Repeated on 2026-12-11** with the library's known-answer test of the hash (`shrincs_hash_selftest`), which
+`shrincs_sign_checked` now runs before and after the two computations. Same program, extended; 0 errors.
+
+| Case | `shrincs_sign_caches` | `shrincs_sign_checked` |
+|---|---|---|
+| stateless (measure-u31) | 4 097 457 / 4 099 077 / 4 101 305 | 8 202 822 / 8 204 850 / 8 208 079 |
+| stateless with top tree cache | 3 411 143 / 3 414 152 / 3 416 191 | 6 826 385 / 6 836 404 / 6 840 157 |
+| stateful, UXMSS 31 leaf 0, node cache | 754 / 906 / 1 015 | 1 622 / 1 931 / 2 137 |
+
+- `shrincs_hash_selftest` returned 1 with the SHA peripheral hook installed (and with software). One call takes
+  27.8 µs with the peripheral and 68.3 µs in software (mean of 1 000 calls), so the two calls add about 0.06 ms to a
+  checked signature; the stateless times are the same as on 2026-12-10.
+
+### Two cores (experiment in the measurement program)
+
+Could the two computations of the check run on the P4's two cores at once? The library's hash hooks and its
+compression counter are plain globals, so `checked.c` installs its own hooks for this: every access to the SHA
+peripheral runs under one spinlock, with one shadow of the message registers; the counter is not read. Each run
+computes the same signature (`shrincs_sign_caches`, same message and `opt_rand`) twice and compares, in three ways:
+
+- **seq:** one after the other on core 0, with these locked hooks (the price of the lock without a second core);
+- **A:** both at once on core 0 and core 1, taking turns on the SHA peripheral;
+- **B:** both at once, core 0 on the SHA peripheral, core 1 with software SHA-256 (two different implementations).
+
+2026-12-11, `-O2`, 5 runs with random messages, µs as min / median / max for both computations together:
+
+| Case | seq (locked hooks) | A, both on the peripheral | B, core 1 in software | for comparison: `shrincs_sign_checked` |
+|---|---|---|---|---|
+| stateless | 9 646 556 / 9 665 575 / 9 676 194 | 7 639 586 / 7 643 456 / 7 644 373 | 16 062 331 / 16 064 188 / 16 069 630 | 8 204 850 |
+| stateless with top tree cache | 8 026 954 / 8 048 136 / 8 070 345 | 6 339 304 / 6 341 455 / 6 346 408 | 13 323 966 / 13 324 667 / 13 330 175 | 6 836 404 |
+| stateful, node cache | 1 798 / 1 943 / 3 072 | 1 161 / 1 274 / 1 838 | 2 881 / 3 116 / 4 820 | 1 931 |
+
+- In every run all results of seq, A and B were byte-identical; the device reported 0 errors.
+- **A** is 21 % faster than the same hooks on one core, but only 7 % faster than `shrincs_sign_checked` with the
+  library's single-core hook (7.64 s instead of 8.20 s stateless): the lock and the shared shadow cost about as much
+  as the second core gains. The peripheral sets a floor: with both computations taking turns on it, the time can
+  not drop below about 5.7 s (measured cost of the peripheral and its registers per hash, twice 1 707 518 hashes).
+- **B** takes as long as the software computation alone (16.1 s): core 0 is done after about 4.1 s and waits.
+- Not measured: faults. Running both computations at the same time on one chip weakens the check against a glitch
+  that hits both cores at once, since both are at about the same step of the same signature; one after the other
+  they are seconds apart.

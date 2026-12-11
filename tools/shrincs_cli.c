@@ -20,6 +20,14 @@
  *                                                      before the top layer's path equal the signature without cache
  *   costt <seckey>                                  -> compressions: build the top tree cache, stateless sign with it,
  *                                                      verify
+ *   signchk <seckey> <msg> <ctx> <opt_rand|-> <ctr|-> -> signature from shrincs_sign_checked (no caches)
+ *   signchkt <seckey> <msg> <ctx> <opt_rand|-> <ctr|-> -> the same with a freshly built top tree cache
+ *   faultarm <n>                                    -> fault-test builds (SHRINCS_FAULT_TEST): corrupt the n-th
+ *                                                      tweakable hash from now on (0: none), "1"; else "ERR nofault"
+ *   faultcalls                                      -> tweakable hashes since the last faultarm
+ *   selftest                                        -> shrincs_hash_selftest: 1 or 0
+ *   faultsha <0|1>                                  -> 1: install a short hash that is permanently wrong (the
+ *                                                      software result with one bit flipped), 0: restore; "1"
  * Errors print "ERR <code>".
  * Copyright (c) 2026 21 Fruits. MIT License.
  */
@@ -59,6 +67,19 @@ static void puthex(const uint8_t *p, size_t n)
     for (size_t i = 0; i < n; i++) printf("%02x", p[i]);
 }
 
+/* A permanently defective short hash: the software result with the lowest bit of the first byte flipped. */
+static void mid16_defective(uint8_t out[16], const uint32_t mid[8], const uint8_t blk[64])
+{
+    uint32_t h[8];
+    memcpy(h, mid, sizeof h);
+    shr_sha256_compress_sw(h, blk);
+    for (int i = 0; i < 4; i++) {
+        out[4 * i] = (uint8_t)(h[i] >> 24); out[4 * i + 1] = (uint8_t)(h[i] >> 16);
+        out[4 * i + 2] = (uint8_t)(h[i] >> 8); out[4 * i + 3] = (uint8_t)h[i];
+    }
+    out[0] ^= 1;
+}
+
 static char line[MAXLINE];
 static uint8_t a[MAXLINE / 2], b[MAXLINE / 2], c[MAXLINE / 2], d[MAXLINE / 2], sig[SHRINCS_SIG_BYTES_MAX];
 static uint8_t top[SHRINCS_TOP_CACHE_BYTES];
@@ -96,6 +117,38 @@ int main(void)
             int r = shrincs_sign(sig, &sl, b, (size_t)nm, c, (size_t)nc, a, have_ctr ? &ctr : NULL, nr ? d : NULL);
             if (r) { printf("ERR %d\n", r); continue; }
             puthex(sig, sl); putchar('\n');
+        } else if ((!strcmp(tok[0], "signchk") || !strcmp(tok[0], "signchkt")) && nt == 6) {
+            long nm, nc, nr;
+            size_t sl = 0;
+            uint64_t ctr = 0;
+            int have_ctr = strcmp(tok[5], "-") != 0, with_top = !strcmp(tok[0], "signchkt");
+            if (have_ctr) ctr = strtoull(tok[5], NULL, 10);
+            if (unhex(a, sizeof a, tok[1]) != SHRINCS_SECKEY_BYTES || (nm = unhex(b, sizeof b, tok[2])) < 0 ||
+                (nc = unhex(c, sizeof c, tok[3])) < 0 || (nr = unhex(d, sizeof d, tok[4])) < 0 ||
+                (nr != 0 && nr != 16)) { puts("ERR arg"); continue; }
+            if (with_top && shrincs_top_cache_build(top, a)) { puts("ERR build"); continue; }
+            int r = shrincs_sign_checked(sig, &sl, b, (size_t)nm, c, (size_t)nc, a, have_ctr ? &ctr : NULL,
+                                         nr ? d : NULL, NULL, 0, with_top ? top : NULL);
+            if (r) { printf("ERR %d\n", r); continue; }
+            puthex(sig, sl); putchar('\n');
+        } else if (!strcmp(tok[0], "faultarm") && nt == 2) {
+#ifdef SHRINCS_FAULT_TEST
+            shrincs_fault_arm(strtoul(tok[1], NULL, 10));
+            puts("1");
+#else
+            puts("ERR nofault");
+#endif
+        } else if (!strcmp(tok[0], "faultcalls") && nt == 1) {
+#ifdef SHRINCS_FAULT_TEST
+            printf("%lu\n", shrincs_fault_calls());
+#else
+            puts("ERR nofault");
+#endif
+        } else if (!strcmp(tok[0], "selftest") && nt == 1) {
+            printf("%d\n", shrincs_hash_selftest());
+        } else if (!strcmp(tok[0], "faultsha") && nt == 2) {
+            shr_sha256_set_mid16(strcmp(tok[1], "0") ? mid16_defective : NULL);
+            puts("1");
         } else if (!strcmp(tok[0], "signc") && nt == 6) {
             long nm, nc, nr;
             size_t sl = 0, cl;
