@@ -310,9 +310,15 @@ returns `SHRINCS_ERR_ABORT` (-6); for a stateful signature the leaf counts as sp
 - **Tests:** with a counting callback every output equals the vectors; stopping at the first, a middle and the last
   call returns -6 with a zeroed output and no further calls; one call later nothing stops; checked signing, key
   generation and both cache builds stop as well; the next call after a stop runs normally.
-- **Limits:** a global setting like the SHA-256 hooks, one computation at a time. The cost of the calls on the device
-  is not measured yet; the firmware still runs without the watchdog. Short computations (verification, stateful
-  signing with the node cache) call it rarely or not at all.
+- **On the ESP32-P4** (2026-12-12, `-O2`, SHA peripheral, task watchdog on with ESP-IDF defaults;
+  [details](firmware/esp32p4/README.md#progress-callback-with-the-task-watchdog-on)): about 0.1 % more time
+  (stateless 4.102 s instead of 4.098 s), one call every 1.0 to 1.3 ms, an abort returns after 7.3 ms. Feeding the
+  watchdog in the callback is not enough on its own: a computation that never yields starves the idle task of its
+  core, which ESP-IDF also watches. A callback that yields one tick about once a second kept the watchdog quiet in a
+  16 s signature with software SHA-256.
+- **Limits:** a global setting like the SHA-256 hooks, one computation at a time. One board, default watchdog
+  settings; other tasks of a real device change how often the idle task runs. Short computations (verification,
+  stateful signing with the node cache) call it rarely or not at all.
 
 ## State
 

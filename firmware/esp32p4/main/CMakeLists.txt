@@ -1,6 +1,6 @@
 # The SHRINCS sources come from the repository's src/, unchanged.
 get_filename_component(R "${COMPONENT_DIR}/../../.." ABSOLUTE)
-idf_component_register(SRCS "main.c" "measure.c" "tearing.c" "checked.c" "sha_hw.c" "${R}/src/shrincs.c" "${R}/src/sha256.c"
+idf_component_register(SRCS "main.c" "measure.c" "tearing.c" "checked.c" "progress.c" "sha_hw.c" "${R}/src/shrincs.c" "${R}/src/sha256.c"
                        INCLUDE_DIRS "." "${R}/src"
                        LDFRAGMENTS "linker.lf"
                        REQUIRES mbedtls esp_hal_security esp_driver_i2c nvs_flash esp_timer esp_hw_support esp_system

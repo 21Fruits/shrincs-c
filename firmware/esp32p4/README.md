@@ -359,3 +359,41 @@ computes the same signature (`shrincs_sign_caches`, same message and `opt_rand`)
 - Not measured: faults. Running both computations at the same time on one chip weakens the check against a glitch
   that hits both cores at once, since both are at about the same step of the same signature; one after the other
   they are seconds apart.
+
+### Progress callback with the task watchdog on
+
+Program `progress` (`progress.c`, `-DSHRINCS_FW_MODE=progress`): the library's progress callback
+(`shrincs_set_progress`, library README, "Progress callback") on the board, with ESP-IDF's task watchdog left on with
+its defaults (5 s timeout, the idle tasks of both cores watched, no panic, a log message per trigger). The measuring
+task subscribes itself; the callback calls `esp_task_wdt_reset()`. Same board and settings as above (`-O2`, SHA
+peripheral unless noted), 2026-12-12, library at internal commit `203edd5`, 5 runs, the same message and `opt_rand`
+with and without the callback. µs as min / median / max:
+
+| Operation | without callback | with callback | calls | one call every |
+|---|---|---|---|---|
+| stateless sign | 4 096 469 / 4 098 328 / 4 224 642 | 4 100 242 / 4 102 264 / 4 102 447 (+0.10 %) | 3 825 | 1.07 ms |
+| stateless sign, top tree cache | 3 414 262 / 3 414 920 / 3 416 008 | 3 417 049 / 3 417 651 / 3 418 692 (+0.08 %) | 3 314 | 1.03 ms |
+| key generation `p4-b10` | 1 940 871 / 1 942 552 / 1 943 177 | 1 943 478 / 1 944 168 / 1 944 648 (+0.08 %) | 1 536 | 1.27 ms |
+| stateful sign, node cache | 700 / 728 / 1 147 | 696 / 725 / 1 148 | 0 | – |
+
+- Every signature and key was the same with and without the callback and verified; the device reported 0 errors.
+- A call costs about 1 µs (watchdog reset included). The one slow run without the callback (4.22 s) had a watchdog
+  trigger, logged from the interrupt, inside it; see below.
+- **Abort:** the callback returned 1 at call 1000 of a stateless signature (529.5 ms in): the call returned -6 after
+  another 7.3 ms, with the signature length 0 and the whole output buffer zeroed.
+
+**Feeding the watchdog is not enough on its own.** A computation that does not yield starves the idle task of its
+core, and ESP-IDF watches the idle tasks by default. One stateless signature with the SHA peripheral (4.1 s) stays
+under the 5 s timeout, but two in a row without a pause do not, and with software SHA-256 one signature takes 16 s:
+
+| Stateless signature with software SHA-256 (16 s) | watchdog triggers | for |
+|---|---|---|
+| callback resets the watchdog | 3 | `IDLE0` |
+| callback resets the watchdog and yields one tick once a second | **0** | – |
+| no callback (negative control) | 3 | the measuring task and `IDLE0` |
+
+The yielding callback costs about 0.1 % more (stateless 4.106 s instead of 4.102 s with the SHA peripheral). So a
+device either lets the callback yield now and then, or takes its signing core's idle task out of the watchdog.
+
+Limits: one board, ESP-IDF's default watchdog settings, the measuring task at priority 5 and not pinned to a core;
+other tasks of a real device (display, USB) change how often the idle task gets to run. The abort time is one run.
