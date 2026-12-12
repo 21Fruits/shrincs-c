@@ -140,7 +140,7 @@ The SHRINCS parameter set itself has no NIST vectors; this checks the code that 
 Result on 2026-12-11, after moving to upstream commit `4a01ad5`, adding checked signing with the hash self-test and
 the provisional negative vectors of the open pull request #144 (`eec73d1`, see [test/vectors](test/vectors/README.md)):
 **1055 of 1055 checks passed**, with `-O2`, with AddressSanitizer/UBSan and with the generic hash path;
-`make test-fault`: 1141 of 1141. With the WOTS+C constant-sum check removed, exactly the eight constant-sum vectors of
+`make test-fault`: 1141 of 1141 (2382 of 2382 since the grinding fault test of 2026-12-12, below). With the WOTS+C constant-sum check removed, exactly the eight constant-sum vectors of
 #144 are accepted.
 (The count fell from 898 because the depth-0 vector was removed; depth 0 is now a rejection test.) The compiler ran with
 `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror`.
@@ -254,8 +254,23 @@ of the n-th tweakable hash, at a random point of the first or the second computa
 | Stateful, BXMSS depth 3 (3 867 per signing) | 1000 | 1000 | of 498 faults: all 498 gave an invalid signature |
 
 The control shows the risk the specification describes: most single faults during stateless signing yield a valid
-signature with different bytes, which verifying before release does not catch. On the stateful path every fault in
-our sample gave an invalid signature, so verifying before release catches it there.
+signature with different bytes, which verifying before release does not catch.
+
+The table above does not cover the stateful path completely: the hook sits in the tweakable hash, not in the WOTS+C
+grinding hash `H_grind`. A second hook (`faultgrind`, counted separately) flips one bit in the output of the n-th
+grinding hash. If it hits the hash of the smallest valid counter, the signer skips that counter and takes the next
+valid one: a stateful signature for the same leaf with different bytes that still verifies, because verification
+does not check that the counter is the smallest (pointed out in
+[SHRINCS/shrincs-bip#162](https://github.com/SHRINCS/shrincs-bip/issues/162)). Our run on 2026-12-12 over every
+grinding hash of both computations of all 17 stateful signatures in `extra.json` (`SHRINCS_GRIND_SAMPLES=100000`):
+
+| Grinding faults | Caught by the check | Same fault without the check (1 036 in the first computation) |
+|---|---|---|
+| 2 072 | all 56 with an effect; the other 2 016 gave the correct signature | 17 gave a **different signature that still verifies**, 11 an invalid one, 1 008 had no effect |
+
+Each of the 17 signatures has exactly one grinding hash whose fault gives a different valid signature: the one of its
+smallest valid counter. So verifying before release is not enough on the stateful path either; computing twice
+catches it. `make test` runs a sample of 60 positions per signature.
 
 - **For:** simple, covers every transient fault in either computation, also on the stateful path, and needs no
   extra memory.

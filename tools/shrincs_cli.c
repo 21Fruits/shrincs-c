@@ -25,6 +25,8 @@
  *   faultarm <n>                                    -> fault-test builds (SHRINCS_FAULT_TEST): corrupt the n-th
  *                                                      tweakable hash from now on (0: none), "1"; else "ERR nofault"
  *   faultcalls                                      -> tweakable hashes since the last faultarm
+ *   faultgrind <n>                                  -> the same for the n-th WOTS+C grinding hash (separate count)
+ *   faultgrindcalls                                 -> grinding hashes since the last faultgrind
  *   selftest                                        -> shrincs_hash_selftest: 1 or 0
  *   faultsha <0|1>                                  -> 1: install a short hash that is permanently wrong (the
  *                                                      software result with one bit flipped), 0: restore; "1"
@@ -86,8 +88,10 @@ static uint8_t top[SHRINCS_TOP_CACHE_BYTES];
 
 int main(void)
 {
+    /* Flush before every read: the branches that print an error leave the loop body early with continue, and on
+     * Windows _IOLBF means full buffering, so a driver waiting for the error line would block. */
     setvbuf(stdout, NULL, _IOLBF, 0);
-    while (fgets(line, sizeof line, stdin)) {
+    while (fflush(stdout) == 0 && fgets(line, sizeof line, stdin)) {
         char *tok[6] = {0};
         int nt = 0;
         for (char *t = strtok(line, " \t\r\n"); t && nt < 6; t = strtok(NULL, " \t\r\n")) tok[nt++] = t;
@@ -141,6 +145,19 @@ int main(void)
         } else if (!strcmp(tok[0], "faultcalls") && nt == 1) {
 #ifdef SHRINCS_FAULT_TEST
             printf("%lu\n", shrincs_fault_calls());
+#else
+            puts("ERR nofault");
+#endif
+        } else if (!strcmp(tok[0], "faultgrind") && nt == 2) {
+#ifdef SHRINCS_FAULT_TEST
+            shrincs_fault_arm_grind(strtoul(tok[1], NULL, 10));
+            puts("1");
+#else
+            puts("ERR nofault");
+#endif
+        } else if (!strcmp(tok[0], "faultgrindcalls") && nt == 1) {
+#ifdef SHRINCS_FAULT_TEST
+            printf("%lu\n", shrincs_fault_grind_calls());
 #else
             puts("ERR nofault");
 #endif

@@ -124,6 +124,8 @@ int shrincs_slhdsa_verify(const uint8_t pk[32], const uint8_t *msg, size_t msgle
 #ifdef SHRINCS_FAULT_TEST
 void shrincs_fault_arm(unsigned long n);       /* test builds only: corrupt the n-th tweakable hash (0: none) */
 unsigned long shrincs_fault_calls(void);       /* tweakable hashes since the last shrincs_fault_arm */
+void shrincs_fault_arm_grind(unsigned long n); /* test builds only: corrupt the n-th WOTS+C grinding hash (0: none) */
+unsigned long shrincs_fault_grind_calls(void); /* grinding hashes since the last shrincs_fault_arm_grind */
 #endif
 
 /* Returns 1 for a valid signature, 0 otherwise. */

@@ -306,6 +306,53 @@ def test_checked(cli, keys):
                  invalid, harmless))
 
 
+def test_checked_grind(cli, keys):
+    """Fault-test builds only: flip one bit of one WOTS+C grinding hash. Hitting the hash of the smallest valid counter
+    makes the signer skip it and take the next valid one: a different stateful signature for the same leaf that still
+    verifies, which verifying before release does not catch. shrincs_sign_checked must refuse every such fault."""
+    if cli.run("faultgrind", "0") != "1":
+        return
+    with open(os.path.join(VEC, "extra.json"), encoding="utf-8") as f:
+        data = json.load(f)
+    rnd = random.Random(162)
+    per_sig = int(os.environ.get("SHRINCS_GRIND_SAMPLES", "60"))
+    total = caught = harmless = dangerous = invalid = 0
+    sigs = [s for s in data["signatures"] if not s["signature"].startswith("ff")]
+    for s in sigs:
+        k = keys[s["key"]]
+        a = [k["seckey"], s["message"], s["ctx"], s["opt_rand"] or "", str(s["state_ctr"])]
+        cli.run("faultgrind", "0")
+        cli.run("sign", *a)
+        calls = int(cli.run("faultgrindcalls"))
+        positions = range(1, 2 * calls + 1)              # a fault in the first or in the second computation
+        for n in sorted(rnd.sample(positions, min(per_sig, len(positions)))):
+            cli.run("faultgrind", str(n))
+            out = cli.run("signchk", *a)
+            check(out == "ERR -5" or out == s["signature"],
+                  "checked signing released other bytes, grinding fault at %d, %s ctr %s" % (n, s["key"], s["state_ctr"]))
+            total += 1
+            if n > calls:                                # second computation: no plain control
+                caught += out == "ERR -5"
+                continue
+            cli.run("faultgrind", str(n))
+            plain = cli.run("sign", *a)
+            if plain == s["signature"]:
+                harmless += 1
+                check(out == s["signature"], "checked signing refused a fault without effect, %s" % s["key"])
+            else:
+                check(out == "ERR -5", "checked signing missed an effective grinding fault, %s" % s["key"])
+                caught += 1
+                if cli.verify(k["pubkey"], s["message"], s["ctx"], plain):
+                    dangerous += 1
+                else:
+                    invalid += 1
+    cli.run("faultgrind", "0")
+    check(dangerous > 0, "no grinding fault gave a different valid signature (control)")
+    print("grinding fault test: %d stateful signatures, %d faults, %d caught by the check; control without check: "
+          "%d gave a different signature that still verifies, %d an invalid one, %d had no effect"
+          % (len(sigs), total, caught, dangerous, invalid, harmless))
+
+
 def main():
     cli = Cli(sys.argv[1])
     test_sha256(cli)
@@ -315,6 +362,7 @@ def main():
     test_sumcheck(cli)
     test_pr144(cli)
     test_checked(cli, keys)
+    test_checked_grind(cli, keys)
     print("RESULT: %d passed, %d failed" % (passed, failed))
     sys.exit(1 if failed else 0)
 

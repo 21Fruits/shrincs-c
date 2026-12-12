@@ -170,14 +170,19 @@ static void one_block(uint8_t out[N], const kctx *k, uint8_t blk[64], size_t n)
 #endif
 
 #ifdef SHRINCS_FAULT_TEST
-/* Test builds only: flip one bit in the output of the n-th tweakable hash after shrincs_fault_arm(n), to check that
- * shrincs_sign_checked notices a computation fault. Never defined in a real build. */
-static unsigned long fault_at, fault_calls;
+/* Test builds only: flip one bit in the output of the n-th tweakable hash after shrincs_fault_arm(n), or of the n-th
+ * WOTS+C grinding hash after shrincs_fault_arm_grind(n), to check that shrincs_sign_checked notices a computation
+ * fault. The two hooks count separately. Never defined in a real build. */
+static unsigned long fault_at, fault_calls, grind_fault_at, grind_calls;
 void shrincs_fault_arm(unsigned long n) { fault_at = n; fault_calls = 0; }
 unsigned long shrincs_fault_calls(void) { return fault_calls; }
+void shrincs_fault_arm_grind(unsigned long n) { grind_fault_at = n; grind_calls = 0; }
+unsigned long shrincs_fault_grind_calls(void) { return grind_calls; }
 #define FAULT_POINT(out) do { if (++fault_calls == fault_at) (out)[0] ^= 1; } while (0)
+#define GRIND_FAULT_POINT(out) do { if (++grind_calls == grind_fault_at) (out)[0] ^= 1; } while (0)
 #else
 #define FAULT_POINT(out) do { } while (0)
+#define GRIND_FAULT_POINT(out) do { } while (0)
 #endif
 
 static void thash(uint8_t out[N], const kctx *k, const uint8_t a[22], const uint8_t *m, size_t mlen)
@@ -232,6 +237,7 @@ static void h_grind(uint8_t out[N], const kctx *k, uint8_t height, uint64_t inde
     shr_sha256_final(&c, d);
     memcpy(out, d, N);
 #endif
+    GRIND_FAULT_POINT(out);
 }
 
 /* ---- Message pieces: 0x00 || len(ctx) || ctx || root || message (contextualized / bound message) ---- */

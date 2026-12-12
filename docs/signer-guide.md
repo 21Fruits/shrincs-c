@@ -1,4 +1,4 @@
-# SHRINCS on a signing device: a guide for implementers (v0.2)
+# SHRINCS on a signing device: a guide for implementers (v0.3)
 
 **For whom:** makers and developers of signing devices (hardware wallets, HSM-like signers) who want to implement
 SHRINCS. **What it is:** a blueprint for how to build and how to check, backed by one implementation, shrincs-c,
@@ -22,8 +22,8 @@ and what we did not check. It follows the SHRINCS draft at commit `4a01ad5` and 
 | Order: increment the counter, store a high-water mark, sign, verify, release. | A power cut after signing but before storing would let the next start reuse the leaf. | Power-cut test in the emulator with a counter model: 300 cuts, 204 signatures on 204 distinct leaves, no reuse; the negative controls (forbidden order, no high-water mark) reused 28 and 27 leaves ([firmware README](../firmware/esp32p4/README.md#power-cut-test-store-then-sign)). | A real secure element (section 3); half-written cells inside it. |
 | A missing or rolled-back counter is a hard stop for the stateful path; never recreate it. | Recreating a counter at 0 reuses every leaf. | Runs "counter deleted", "rolled back", "flash": stateful path off, only stateless signatures. | Every storage failure mode of the flash layer. |
 | Fall back to stateless signing when the state is unsure. | Stateless signing spends no leaf. | Measured: 4.10 s (3.42 s with the top tree cache) on the ESP32-P4. | Whether this is acceptable for users. |
-| Verify every signature before release, and know its limit. | It catches broken stateful signatures; it does not catch a fault during stateless signing (section 5). | Fault injection, section 5. | — |
-| Re-issuing after an interruption: open. | The specification does not say whether a signature may be recomputed under the previous counter. | Asked upstream: SHRINCS/shrincs-bip#162. Our signer spends a new leaf instead. | — |
+| Verify every signature before release, and know its limit. | It catches many broken signatures; it does not catch a fault that yields a different valid signature, during stateless signing or in the grinding of a stateful one (section 5). | Fault injection, section 5. | — |
+| After an interruption, re-issue only a stored signature, never recompute one under the previous counter. Store it with a digest of `ctx` and `message`, and return it only for an identical request; otherwise sign with the next counter or statelessly. | A recomputation that hits a fault can give a second, different signature for the same leaf (section 5). A retried request may be a new transaction. | Discussed upstream: SHRINCS/shrincs-bip#162 (proposed wording). Our signer spends a new leaf instead; storing and re-issuing is not implemented. | Storing the signature itself. |
 
 ## 3. A secure element as the counter (pending the test on a real SE050E)
 
@@ -45,7 +45,7 @@ and what we did not check. It follows the SHRINCS draft at commit `4a01ad5` and 
 
 | What to do | Why | How we checked it | Not checked |
 |---|---|---|---|
-| Compute every stateless signature twice and release it only if both agree. | A single fault can make a one-time key sign a wrong value while the signature still verifies (specification, "Computation Faults", MUST). | Fault injection (one bit in one hash output): 200 of 200 caught; without the check 84 of 102 faults gave a different signature that still verifies. Stateful: 1 000 of 1 000 caught, without the check all invalid ([README](../README.md#fault-countermeasure-checked-signing)). | Faults in control flow, in the comparison and in the message digest. |
+| Compute every signature twice, stateless and stateful, and release it only if both agree. | A single fault can make a one-time key sign a wrong value while the signature still verifies (specification, "Computation Faults", MUST). On the stateful path a fault in the WOTS+C grinding can skip the smallest valid counter and give a different signature that still verifies. | Fault injection (one bit in one hash output): stateless 200 of 200 caught; without the check 84 of 102 faults gave a different signature that still verifies. Stateful tweakable hashes: 1 000 of 1 000 caught, without the check all invalid. Stateful grinding hash: all 56 effective faults of 2 072 caught; without the check 17 of 28 effective faults gave a different signature that still verifies ([README](../README.md#fault-countermeasure-checked-signing)). Stateful costs 1.5 ms instead of 0.7 ms on the ESP32-P4. | Faults in control flow, in the comparison and in the message digest. |
 | Run a known-answer test of the hash before and after. | A permanently wrong hash repeats identically in both computations. | `shrincs_hash_selftest` (7 compressions), with a simulated defective hash. | Defects that hit only some inputs. |
 | Budget the time. | Twice the work. | ESP32-P4: 8.20 s instead of 4.10 s, 6.84 s instead of 3.42 s with the top tree cache; two cores sharing one SHA unit only 7 % faster; a second pass in software SHA 16.1 s. | Deliberate repeated fault injection. |
 
