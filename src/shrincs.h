@@ -35,6 +35,7 @@ extern "C" {
 #define SHRINCS_ERR_ARG           -3   /* ctx longer than 255 bytes */
 #define SHRINCS_ERR_CACHE         -4   /* node cache of the wrong size, or not matching the key */
 #define SHRINCS_ERR_FAULT         -5   /* shrincs_sign_checked: the two computations differ */
+#define SHRINCS_ERR_ABORT         -6   /* the progress callback asked to stop; output wiped */
 
 #define SHRINCS_CACHE_MAX_BXMSS_DEPTH 16   /* the node cache of BXMSS 16 is 2 MB */
 
@@ -109,6 +110,16 @@ int shrincs_sign_checked(uint8_t *sig, size_t *siglen, const uint8_t *msg, size_
 /* Known-answer test of the installed SHA-256 paths (streaming hash and short hash from a midstate, i.e. also a
  * platform's hardware hook). 1 if every answer is right, else 0. 7 compressions. */
 int shrincs_hash_selftest(void);
+
+/* Optional progress callback for long computations on a device: stateless signing (about 1.7 million compressions),
+ * key generation and building the caches run for seconds there. While one of them runs, f(user) is called about once
+ * per one-time public key and per 64 FORS leaves, i.e. every few hundred compressions: enough to feed a watchdog,
+ * update a display or let other tasks run. If f returns nonzero, the computation stops early, its output is wiped
+ * and the call returns SHRINCS_ERR_ABORT; for a stateful signature the leaf of state_ctr counts as spent, as for any
+ * signature that was started. f must not call into this library. NULL (the default) turns it off; outputs are the
+ * same with and without a callback. Global setting, like the SHA-256 hooks: one computation at a time. */
+typedef int (*shrincs_progress_fn)(void *user);
+void shrincs_set_progress(shrincs_progress_fn f, void *user);
 
 #ifdef SHRINCS_SLH_DSA_128S
 /* Test builds only (make test-slhdsa): FIPS 205 SLH-DSA-SHA2-128s, pure external interface. */

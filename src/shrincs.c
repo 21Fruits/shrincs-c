@@ -368,9 +368,32 @@ static void wots_tw_indexes(uint16_t idx[WOTS_TW_CHAIN_COUNT], const uint8_t msg
         idx[WOTS_TW_CHAIN_COUNT - 1 - i] = (uint16_t)((csum >> (WOTS_TW_CHAIN_BITS * i)) & W_MAX);
 }
 
+/* ---- Progress callback (optional, see shrincs.h). tick() runs once per one-time public key (WOTS-TW, WOTS+C) and
+ * once per 64 FORS leaves, i.e. every few hundred compressions. Once the callback asks to stop, every further key
+ * and subtree is skipped (zeros), so the computation unwinds quickly; the public entry points then wipe their output
+ * and return SHRINCS_ERR_ABORT. Global state, like the SHA-256 hooks: one computation at a time. ---- */
+static shrincs_progress_fn progress_fn;
+static void *progress_user;
+static int aborted;
+
+void shrincs_set_progress(shrincs_progress_fn f, void *user)
+{
+    progress_fn = f;
+    progress_user = user;
+}
+
+static int tick(void)
+{
+    if (!aborted && progress_fn && progress_fn(progress_user)) aborted = 1;
+    return aborted;
+}
+
+#define FORS_TICK_HEIGHT 6                 /* one tick per FORS subtree of 64 leaves */
+
 static void wots_tw_pk_gen(uint8_t out[N], const kctx *k, uint8_t layer, uint64_t tree, uint32_t kp)
 {
     uint8_t tips[WOTS_TW_CHAINS_SIZE], a[22];
+    if (tick()) { memset(out, 0, N); return; }
     for (uint32_t i = 0; i < WOTS_TW_CHAIN_COUNT; i++) {
         adrs(a, layer, tree, SL_WOTS_TW_PRF, kp, i, 0);
         prf(tips + N * i, k, a);
@@ -411,6 +434,7 @@ static void wots_tw_pk_from_sig(uint8_t out[N], const uint8_t *sig, const uint8_
 static void xmss_node(uint8_t out[N], const kctx *k, uint32_t idx, uint32_t height, uint8_t layer, uint64_t tree)
 {
     uint8_t ch[2 * N], a[22];
+    if (aborted) { memset(out, 0, N); return; }
     if (height == 0) {
         wots_tw_pk_gen(out, k, layer, tree, idx);
         return;
@@ -489,6 +513,7 @@ static int hypertree_verify(const uint8_t msg_in[N], const uint8_t *sig, const k
 static void fors_node(uint8_t out[N], const kctx *k, uint32_t idx, uint32_t height, uint64_t tree, uint32_t kp)
 {
     uint8_t ch[2 * N], a[22];
+    if (aborted || (height == FORS_TICK_HEIGHT && tick())) { memset(out, 0, N); return; }
     if (height == 0) {
         uint8_t sk[N];
         adrs(a, 0, tree, SL_FORS_PRF, kp, 0, idx);
@@ -601,11 +626,13 @@ int shrincs_top_cache_build(uint8_t cache[SHRINCS_TOP_CACHE_BYTES], const uint8_
 {
     uint8_t root[N];
     kctx k;
+    aborted = 0;
     kctx_init(&k, seckey + 32, seckey);
     for (uint32_t i = 0; i < (1u << SPHX_XMSS_HEIGHT); i++)
         wots_tw_pk_gen(cache + N * top_slot(0, i), &k, SPHX_LAYER_COUNT - 1, 0, i);
     top_fold(root, cache, cache, &k);
     wipe(&k, sizeof k);
+    if (aborted) { wipe(cache, SHRINCS_TOP_CACHE_BYTES); return SHRINCS_ERR_ABORT; }
     return memcmp(root, seckey + 48, N) ? SHRINCS_ERR_CACHE : SHRINCS_OK;
 }
 
@@ -663,6 +690,7 @@ static void wots_c_prf_adrs(uint8_t a[22], uint8_t height, uint64_t index, int b
 static void wots_c_pk_gen(uint8_t out[N], const kctx *k, uint8_t height, uint64_t index, int balanced, uint8_t depth)
 {
     uint8_t tips[WOTS_C_CHAINS_SIZE], a[22];
+    if (tick()) { memset(out, 0, N); return; }
     for (uint32_t i = 0; i < WOTS_C_CHAIN_COUNT; i++) {
         wots_c_prf_adrs(a, height, index, balanced, depth, i);
         prf(tips + N * i, k, a);
@@ -716,6 +744,7 @@ static void fxmss_node(uint8_t out[N], const kctx *k, uint64_t index, uint8_t he
 {
     unsigned node_depth = FXMSS_HEIGHT - height;
     uint8_t buf[2 * N], a[22];
+    if (aborted) { memset(out, 0, N); return; }
     if (node_depth == depth || (!balanced && index == 1)) {
         wots_c_pk_gen(out, k, height, index, balanced, depth);
         return;
@@ -830,6 +859,7 @@ int shrincs_cache_build(uint8_t *cache, size_t cachelen, const uint8_t seckey[SH
     uint8_t root[N];
     kctx k;
     if (d == 0 || need == 0 || cachelen != need) return SHRINCS_ERR_CACHE;
+    aborted = 0;
     kctx_init(&k, seckey + 32, seckey);
     if (!balanced) {
         for (unsigned j = 1; j <= d; j++)
@@ -841,6 +871,7 @@ int shrincs_cache_build(uint8_t *cache, size_t cachelen, const uint8_t seckey[SH
     }
     cache_fold(root, cache, cache, &k, balanced, d);
     wipe(&k, sizeof k);
+    if (aborted) { wipe(cache, cachelen); return SHRINCS_ERR_ABORT; }
     return memcmp(root, sf_root, N) ? SHRINCS_ERR_CACHE : SHRINCS_OK;
 }
 
@@ -908,9 +939,16 @@ int shrincs_keygen(uint8_t seckey[SHRINCS_SECKEY_BYTES], uint8_t pubkey[SHRINCS_
     kctx k;
     uint8_t sl_root[N], sf_root[N];
     if (!check_structure(structure)) return SHRINCS_ERR_STRUCTURE;
+    aborted = 0;
     kctx_init(&k, seed + 32, seed);
     xmss_node(sl_root, &k, 0, SPHX_XMSS_HEIGHT, SPHX_LAYER_COUNT - 1, 0);
     fxmss_node(sf_root, &k, 0, FXMSS_HEIGHT, structure[0] == SHRINCS_SHAPE_BALANCED, structure[1]);
+    if (aborted) {
+        wipe(&k, sizeof k);
+        wipe(seckey, SHRINCS_SECKEY_BYTES);
+        wipe(pubkey, SHRINCS_PUBKEY_BYTES);
+        return SHRINCS_ERR_ABORT;
+    }
     memcpy(seckey, seed, 48);          /* sk_seed || sk_prf || pk_seed */
     memcpy(seckey + 48, sl_root, N);
     memcpy(seckey + 64, structure, 2);
@@ -984,14 +1022,16 @@ int shrincs_sign_caches(uint8_t *sig, size_t *siglen, const uint8_t *msg, size_t
     /* a cache must have exactly the size of its structure; structures without a cache (size 0) take none */
     if (cache && (cachelen == 0 || cachelen != shrincs_cache_bytes(structure))) return SHRINCS_ERR_CACHE;
     m.ctx = ctx; m.ctxlen = ctxlen; m.msg = msg; m.msglen = msglen;
+    aborted = 0;
     kctx_init(&k, pk_seed, seckey);
 
     if (!leaf_select(&leaf_index, &leaf_height, structure, state_ctr)) {
         m.root = sf_root;                       /* bind the stateless signature to the stateful keypair */
         sig[0] = FXMSS_HEIGHT;
         slh_dsa_sign(sig + 1, &m, &k, sk_prf, sl_root, opt_rand, top_cache);
-        *siglen = SHRINCS_SL_SIG_BYTES;
         wipe(&k, sizeof k);
+        if (aborted) { wipe(sig, SHRINCS_SL_SIG_BYTES); return SHRINCS_ERR_ABORT; }
+        *siglen = SHRINCS_SL_SIG_BYTES;
         return SHRINCS_OK;
     }
 
@@ -1007,6 +1047,10 @@ int shrincs_sign_caches(uint8_t *sig, size_t *siglen, const uint8_t *msg, size_t
         for (size_t i = 0; i < isz; i++) sig[1 + N + i] = (uint8_t)(leaf_index >> (8 * (isz - 1 - i)));
         r = fxmss_sign(sig + 1 + N + isz, digest, &k, leaf_index, leaf_height, structure[0] == SHRINCS_SHAPE_BALANCED,
                        structure[1], cache);
+        if (r == SHRINCS_OK && aborted) {
+            wipe(sig, 1 + N + isz + 2 + WOTS_C_CHAINS_SIZE + (size_t)N * leaf_depth);
+            r = SHRINCS_ERR_ABORT;
+        }
         if (r == SHRINCS_OK) *siglen = 1 + N + isz + 2 + WOTS_C_CHAINS_SIZE + (size_t)N * leaf_depth;
     }
     wipe(&k, sizeof k);
@@ -1081,6 +1125,7 @@ int shrincs_sign_checked(uint8_t *sig, size_t *siglen, const uint8_t *msg, size_
     shr_sha256(d1, sig, len1);
     r = shrincs_sign_caches(sig, siglen, msg, msglen, ctx, ctxlen, seckey, state_ctr, opt_rand, cache, cachelen,
                             top_cache);
+    if (r == SHRINCS_ERR_ABORT) return r;      /* sig wiped and siglen 0 by shrincs_sign_caches */
     if (r == SHRINCS_OK) shr_sha256(d2, sig, *siglen);
     if (r != SHRINCS_OK || *siglen != len1 || memcmp(d1, d2, sizeof d1) != 0 || !shrincs_hash_selftest()) {
         wipe(sig, SHRINCS_SIG_BYTES_MAX);

@@ -353,6 +353,57 @@ def test_checked_grind(cli, keys):
           % (len(sigs), total, caught, dangerous, invalid, harmless))
 
 
+def test_progress(cli, keys):
+    """The progress callback must not change any output, must be called during long computations, and must stop them
+    with SHRINCS_ERR_ABORT (-6) and a wiped output when it asks to; the next call runs normally again."""
+    with open(os.path.join(VEC, "extra.json"), encoding="utf-8") as f:
+        data = json.load(f)
+    def args(s):
+        k = keys[s["key"]]
+        ctr = "-" if s["state_ctr"] is None else str(s["state_ctr"])
+        return k, [k["seckey"], s["message"], s["ctx"], s["opt_rand"] or "", ctr]
+    stateless = next(s for s in data["signatures"] if s["signature"].startswith("ff") and s["key"] == "extra-u3")
+    stateful = next(s for s in data["signatures"] if not s["signature"].startswith("ff") and s["key"] == "extra-b3")
+    kb = keys["extra-b3"]
+    calls = {}
+    cli.run("progress", "0")
+    check(cli.run("keygen", kb["seed"], kb["structure"]).split() == [kb["seckey"], kb["pubkey"]], "keygen with callback")
+    calls["keygen"] = int(cli.run("progcalls"))
+    for name, s in (("stateless", stateless), ("stateful", stateful)):
+        _, a = args(s)
+        cli.run("progress", "0")
+        check(cli.run("sign", *a) == s["signature"], "%s signature with callback" % name)
+        calls[name] = int(cli.run("progcalls"))
+        cli.run("progress", "0")
+        check(cli.run("signt", *a) == s["signature"], "%s signature with callback and top tree cache" % name)
+    for name, n in calls.items():
+        check(n > 0, "callback not called during " + name)
+    # Stop at the first call, in the middle, and at the very last call; one call later nothing stops.
+    for name, s in (("stateless", stateless), ("stateful", stateful)):
+        _, a = args(s)
+        n = calls[name]
+        for stop in (1, n // 2, n):
+            cli.run("progress", str(stop))
+            check(cli.run("sign", *a) == "ERR -6", "%s signing not stopped at call %d" % (name, stop))
+            check(cli.run("sigzero", str(len(s["signature"]) // 2)) == "1", "%s signature not wiped" % name)
+            check(int(cli.run("progcalls")) == stop, "%s signing called back after the stop" % name)
+        cli.run("progress", str(n + 1))
+        check(cli.run("sign", *a) == s["signature"], "%s signing stopped without being asked" % name)
+        cli.run("progress", "2")
+        check(cli.run("signchk", *a) == "ERR -6", "checked %s signing not stopped" % name)
+    cli.run("progress", "3")
+    check(cli.run("keygen", kb["seed"], kb["structure"]) == "ERR -6", "keygen not stopped")
+    cli.run("progress", "3")
+    check(cli.run("topbuild", kb["seckey"]) == "-6 1", "top tree cache build not stopped or not wiped")
+    cli.run("progress", "3")
+    check(cli.run("nodebuild", kb["seckey"]) == "-6 1", "node cache build not stopped or not wiped")
+    cli.run("progress", "-")
+    check(cli.run("topbuild", kb["seckey"]) == "0 0", "top tree cache build after a stop")
+    check(cli.run("nodebuild", kb["seckey"]) == "0 0", "node cache build after a stop")
+    check(cli.run("sign", *args(stateless)[1]) == stateless["signature"], "signing after a stop")
+    print("progress callback: %s calls" % ", ".join("%s %d" % kv for kv in calls.items()))
+
+
 def main():
     cli = Cli(sys.argv[1])
     test_sha256(cli)
@@ -363,6 +414,7 @@ def main():
     test_pr144(cli)
     test_checked(cli, keys)
     test_checked_grind(cli, keys)
+    test_progress(cli, keys)
     print("RESULT: %d passed, %d failed" % (passed, failed))
     sys.exit(1 if failed else 0)
 

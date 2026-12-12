@@ -30,6 +30,12 @@
  *   selftest                                        -> shrincs_hash_selftest: 1 or 0
  *   faultsha <0|1>                                  -> 1: install a short hash that is permanently wrong (the
  *                                                      software result with one bit flipped), 0: restore; "1"
+ *   progress <-|0|n>                                -> progress callback off (-), counting only (0), or asking to
+ *                                                      stop at its n-th call; "1"
+ *   progcalls                                       -> callback calls since the last progress command
+ *   sigzero <n>                                     -> 1 if the first n bytes of the signature buffer are zero
+ *   topbuild <seckey>                               -> shrincs_top_cache_build: "<result> <1 if cache all zero>"
+ *   nodebuild <seckey>                              -> shrincs_cache_build: "<result> <1 if cache all zero>"
  * Errors print "ERR <code>".
  * Copyright (c) 2026 21 Fruits. MIT License.
  */
@@ -80,6 +86,21 @@ static void mid16_defective(uint8_t out[16], const uint32_t mid[8], const uint8_
         out[4 * i + 2] = (uint8_t)(h[i] >> 8); out[4 * i + 3] = (uint8_t)h[i];
     }
     out[0] ^= 1;
+}
+
+static unsigned long prog_calls, prog_stop;
+
+static int progress_cb(void *user)
+{
+    (void)user;
+    return ++prog_calls == prog_stop;
+}
+
+static int all_zero(const uint8_t *p, size_t n)
+{
+    uint8_t acc = 0;
+    for (size_t i = 0; i < n; i++) acc |= p[i];
+    return acc == 0;
 }
 
 static char line[MAXLINE];
@@ -161,6 +182,30 @@ int main(void)
 #else
             puts("ERR nofault");
 #endif
+        } else if (!strcmp(tok[0], "progress") && nt == 2) {
+            prog_calls = 0;
+            prog_stop = strcmp(tok[1], "-") ? strtoul(tok[1], NULL, 10) : 0;
+            shrincs_set_progress(strcmp(tok[1], "-") ? progress_cb : NULL, NULL);
+            puts("1");
+        } else if (!strcmp(tok[0], "progcalls") && nt == 1) {
+            printf("%lu\n", prog_calls);
+        } else if (!strcmp(tok[0], "sigzero") && nt == 2) {
+            unsigned long n = strtoul(tok[1], NULL, 10);
+            printf("%d\n", n <= sizeof sig && all_zero(sig, n));
+        } else if (!strcmp(tok[0], "topbuild") && nt == 2) {
+            if (unhex(a, sizeof a, tok[1]) != SHRINCS_SECKEY_BYTES) { puts("ERR arg"); continue; }
+            memset(top, 0xa5, sizeof top);
+            int r = shrincs_top_cache_build(top, a);
+            printf("%d %d\n", r, all_zero(top, sizeof top));
+        } else if (!strcmp(tok[0], "nodebuild") && nt == 2) {
+            if (unhex(a, sizeof a, tok[1]) != SHRINCS_SECKEY_BYTES) { puts("ERR arg"); continue; }
+            size_t cl = shrincs_cache_bytes(a + 64);
+            uint8_t *cache = cl ? malloc(cl) : NULL;
+            if (!cache) { puts("ERR nocache"); continue; }
+            memset(cache, 0xa5, cl);
+            int r = shrincs_cache_build(cache, cl, a);
+            printf("%d %d\n", r, all_zero(cache, cl));
+            free(cache);
         } else if (!strcmp(tok[0], "selftest") && nt == 1) {
             printf("%d\n", shrincs_hash_selftest());
         } else if (!strcmp(tok[0], "faultsha") && nt == 2) {

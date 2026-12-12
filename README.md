@@ -4,7 +4,8 @@ An independent C implementation of **SHRINCS**, written from the specification a
 is the hash-based signature scheme proposed for a Bitcoin cryptography upgrade ([specification draft](https://github.com/SHRINCS/shrincs-bip), commit `4a01ad5`; discussion:
 [Design for a Bitcoin cryptography upgrade](https://delvingbitcoin.org/t/design-for-a-bitcoin-cryptography-upgrade/3338)).
 It covers key generation, stateful signing (WOTS+C / FXMSS), stateless signing (the SLH-DSA-style hypertree with the
-SHRINCS parameter set) and verification. SHA-256 is part of the code; there are no other dependencies.
+SHRINCS parameter set) and verification. SHA-256 is part of the code; there are no other dependencies. It implements the BIP draft above, not the earlier
+construction of the SHRINCS paper (with PORS+FP for the stateless part); signatures of the two are not compatible.
 
 21 Fruits builds hardware and software for the Bitcoin ecosystem. We wrote this to learn what SHRINCS costs on a
 hardware signer and to contribute tests and data to its review.
@@ -140,7 +141,8 @@ The SHRINCS parameter set itself has no NIST vectors; this checks the code that 
 Result on 2026-12-11, after moving to upstream commit `4a01ad5`, adding checked signing with the hash self-test and
 the provisional negative vectors of the open pull request #144 (`eec73d1`, see [test/vectors](test/vectors/README.md)):
 **1055 of 1055 checks passed**, with `-O2`, with AddressSanitizer/UBSan and with the generic hash path;
-`make test-fault`: 1141 of 1141 (2382 of 2382 since the grinding fault test of 2026-12-12, below). With the WOTS+C constant-sum check removed, exactly the eight constant-sum vectors of
+`make test-fault`: 1141 of 1141 (2382 of 2382 since the grinding fault test of 2026-12-12, below). Since the
+progress callback of 2026-12-12 (below): 1091 of 1091, `make test-fault` 2418 of 2418. With the WOTS+C constant-sum check removed, exactly the eight constant-sum vectors of
 #144 are accepted.
 (The count fell from 898 because the depth-0 vector was removed; depth 0 is now a rejection test.) The compiler ran with
 `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror`.
@@ -293,6 +295,24 @@ catches it. `make test` runs a sample of 60 positions per signature.
   ([details](firmware/esp32p4/README.md#two-cores-experiment-in-the-measurement-program)). Computing both at the
   same time also brings them close in time, which a fault hitting both cores at once could exploit; the library
   stays sequential.
+
+## Progress callback
+
+Stateless signing, key generation and building the caches run for seconds on a microcontroller (4.10 s for a
+stateless signature on the ESP32-P4). Without a way out of that loop, a device cannot feed its watchdog, update its
+display or cancel; our test firmware switches the task watchdog off for that reason. `shrincs_set_progress(f, user)`
+installs an optional callback: `f(user)` is called once per one-time public key and per 64 FORS leaves, i.e. every
+few hundred compressions. If it returns nonzero, the computation stops early, its output is wiped and the call
+returns `SHRINCS_ERR_ABORT` (-6); for a stateful signature the leaf counts as spent.
+
+- **Calls** (`make test`): a stateless signature 3 825, key generation with BXMSS 3 520, a stateful signature with
+  BXMSS 3 and no node cache 7. On the ESP32-P4 that is roughly one call per millisecond for a stateless signature.
+- **Tests:** with a counting callback every output equals the vectors; stopping at the first, a middle and the last
+  call returns -6 with a zeroed output and no further calls; one call later nothing stops; checked signing, key
+  generation and both cache builds stop as well; the next call after a stop runs normally.
+- **Limits:** a global setting like the SHA-256 hooks, one computation at a time. The cost of the calls on the device
+  is not measured yet; the firmware still runs without the watchdog. Short computations (verification, stateful
+  signing with the node cache) call it rarely or not at all.
 
 ## State
 
