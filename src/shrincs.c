@@ -157,13 +157,19 @@ static void kctx_init(kctx *k, const uint8_t pk_seed[N], const uint8_t *sk_seed)
 #ifndef SHRINCS_GENERIC_THASH
 typedef union { uint8_t b[64]; uint32_t align[16]; } block;      /* aligned, as shr_sha256_mid16 asks */
 
-static void one_block(uint8_t out[N], const kctx *k, uint8_t blk[64], size_t n)
+/* padding and length (in bits, including the keyed block) after n message bytes */
+static void pad_block(uint8_t blk[64], size_t n)
 {
     uint32_t bits = (uint32_t)(64 + n) * 8;
     blk[n] = 0x80;
     memset(blk + n + 1, 0, 63 - n);
     blk[62] = (uint8_t)(bits >> 8);
     blk[63] = (uint8_t)bits;
+}
+
+static void one_block(uint8_t out[N], const kctx *k, uint8_t blk[64], size_t n)
+{
+    pad_block(blk, n);
     shr_sha256_mid16(out, k->mid.h, blk);
     wipe(blk, 64);                        /* the input may be secret */
 }
@@ -346,17 +352,61 @@ static void leaf_bytes(uint8_t leaf[9], uint8_t height, uint64_t index)
     be64(leaf + 1, index);
 }
 
-/* =========================== WOTS-TW (stateless) =========================== */
+/* =========================== WOTS chains (both variants) =========================== */
 
-static void wots_tw_chain(uint8_t node[N], unsigned start, unsigned stop, const kctx *k, uint8_t layer,
-                          uint64_t tree, uint32_t kp, uint32_t chain)
+/* The count chains of one WOTS key: chain i starts from vals + N*i, runs from start[i] (0 if start is NULL) to
+ * stop[i] (W_MAX if stop is NULL) with the address (height, index, type, w1, i, j), and its end value replaces
+ * vals + N*i. With prf_type nonzero the start values are not read but derived first, chain i's as
+ * PRF(height, index, prf_type, prf_w1, i, 0), i.e. a tweaked hash of sk_seed in the same block layout as a chain
+ * step with j = 0 (only for chains that start at 0). With the one-block path all chains go to shr_sha256_chains at
+ * once, the PRFs as one step before, so that a platform hook can interleave them; fault-test and generic builds
+ * keep one tweaked hash per step (the fault hooks count those). */
+#define CHAINS_MAX WOTS_TW_CHAIN_COUNT
+#if WOTS_C_CHAIN_COUNT > CHAINS_MAX
+#error "CHAINS_MAX too small"
+#endif
+static void chains(uint8_t *vals, const uint16_t *start, const uint16_t *stop, unsigned count, const kctx *k,
+                   uint8_t height, uint64_t index, uint8_t type, uint32_t w1, uint8_t prf_type, uint32_t prf_w1)
 {
-    uint8_t a[22];
-    for (unsigned j = start; j < stop; j++) {
-        adrs(a, layer, tree, SL_WOTS_TW_HASH, kp, chain, j);
-        thash(node, k, a, node, N);
+#if !defined(SHRINCS_GENERIC_THASH) && !defined(SHRINCS_FAULT_TEST)
+    block b[CHAINS_MAX];
+    uint8_t s[CHAINS_MAX], e[CHAINS_MAX];
+    for (unsigned i = 0; i < count; i++) {
+        uint8_t *p = b[i].b;
+        adrs(p, height, index, prf_type ? prf_type : type, prf_type ? prf_w1 : w1, i, 0);
+        memcpy(p + 22, prf_type ? k->sk_seed : vals + N * i, N);
+        pad_block(p, 22 + N);
+        s[i] = 0;
+        e[i] = 1;
     }
+    if (prf_type) {
+        shr_sha256_chains(k->mid.h, b[0].b, count, s, e);     /* the PRFs: one step with j = 0 */
+        for (unsigned i = 0; i < count; i++) adrs(b[i].b, height, index, type, w1, i, 0);  /* value stays */
+    }
+    for (unsigned i = 0; i < count; i++) {
+        s[i] = (uint8_t)(start ? start[i] : 0);
+        e[i] = (uint8_t)(stop ? stop[i] : W_MAX);
+    }
+    shr_sha256_chains(k->mid.h, b[0].b, count, s, e);
+    for (unsigned i = 0; i < count; i++) memcpy(vals + N * i, b[i].b + 22, N);
+    wipe(b, sizeof b[0] * count);         /* chain values may be secret */
+#else
+    uint8_t a[22];
+    for (unsigned i = 0; i < count; i++) {
+        unsigned j0 = start ? start[i] : 0, j1 = stop ? stop[i] : W_MAX;
+        if (prf_type) {
+            adrs(a, height, index, prf_type, prf_w1, i, 0);
+            prf(vals + N * i, k, a);
+        }
+        for (unsigned j = j0; j < j1; j++) {
+            adrs(a, height, index, type, w1, i, j);
+            thash(vals + N * i, k, a, vals + N * i, N);
+        }
+    }
+#endif
 }
+
+/* =========================== WOTS-TW (stateless) =========================== */
 
 static void wots_tw_indexes(uint16_t idx[WOTS_TW_CHAIN_COUNT], const uint8_t msg[N])
 {
@@ -374,7 +424,7 @@ static void wots_tw_indexes(uint16_t idx[WOTS_TW_CHAIN_COUNT], const uint8_t msg
  * and return SHRINCS_ERR_ABORT. Global state, like the SHA-256 hooks: one computation at a time. ---- */
 static shrincs_progress_fn progress_fn;
 static void *progress_user;
-static int aborted;
+static volatile int aborted;              /* read by jobs on other cores (shrincs_set_parallel) */
 
 void shrincs_set_progress(shrincs_progress_fn f, void *user)
 {
@@ -388,17 +438,30 @@ static int tick(void)
     return aborted;
 }
 
-#define FORS_TICK_HEIGHT 6                 /* one tick per FORS subtree of 64 leaves */
+#define FORS_TICK_LEAVES 64                /* one tick per 64 FORS leaves */
 
+/* ---- Parallel runner (optional, see shrincs.h) ---- */
+static shrincs_parallel_fn parallel_fn;
+
+void shrincs_set_parallel(shrincs_parallel_fn f)
+{
+    parallel_fn = f;
+}
+
+static void run_jobs(shrincs_job_fn job, void *ctx, uint32_t count)
+{
+    if (parallel_fn) {
+        parallel_fn(job, ctx, count);
+    } else {
+        for (uint32_t i = 0; i < count; i++) job(ctx, i, 1);
+    }
+}
+
+/* No tick here: the callers tick (only on the calling thread). */
 static void wots_tw_pk_gen(uint8_t out[N], const kctx *k, uint8_t layer, uint64_t tree, uint32_t kp)
 {
     uint8_t tips[WOTS_TW_CHAINS_SIZE], a[22];
-    if (tick()) { memset(out, 0, N); return; }
-    for (uint32_t i = 0; i < WOTS_TW_CHAIN_COUNT; i++) {
-        adrs(a, layer, tree, SL_WOTS_TW_PRF, kp, i, 0);
-        prf(tips + N * i, k, a);
-        wots_tw_chain(tips + N * i, 0, W_MAX, k, layer, tree, kp, i);
-    }
+    chains(tips, NULL, NULL, WOTS_TW_CHAIN_COUNT, k, layer, tree, SL_WOTS_TW_HASH, kp, SL_WOTS_TW_PRF, kp);
     adrs(a, layer, tree, SL_WOTS_TW_PK, kp, 0, 0);
     thash(out, k, a, tips, sizeof tips);
 }
@@ -407,13 +470,8 @@ static void wots_tw_sign(uint8_t sig[WOTS_TW_CHAINS_SIZE], const uint8_t msg[N],
                          uint64_t tree, uint32_t kp)
 {
     uint16_t idx[WOTS_TW_CHAIN_COUNT];
-    uint8_t a[22];
     wots_tw_indexes(idx, msg);
-    for (uint32_t i = 0; i < WOTS_TW_CHAIN_COUNT; i++) {
-        adrs(a, layer, tree, SL_WOTS_TW_PRF, kp, i, 0);
-        prf(sig + N * i, k, a);
-        wots_tw_chain(sig + N * i, 0, idx[i], k, layer, tree, kp, i);
-    }
+    chains(sig, NULL, idx, WOTS_TW_CHAIN_COUNT, k, layer, tree, SL_WOTS_TW_HASH, kp, SL_WOTS_TW_PRF, kp);
 }
 
 static void wots_tw_pk_from_sig(uint8_t out[N], const uint8_t *sig, const uint8_t msg[N], const kctx *k,
@@ -423,10 +481,120 @@ static void wots_tw_pk_from_sig(uint8_t out[N], const uint8_t *sig, const uint8_
     uint8_t tips[WOTS_TW_CHAINS_SIZE], a[22];
     wots_tw_indexes(idx, msg);
     memcpy(tips, sig, sizeof tips);
-    for (uint32_t i = 0; i < WOTS_TW_CHAIN_COUNT; i++)
-        wots_tw_chain(tips + N * i, idx[i], W_MAX, k, layer, tree, kp, i);
+    chains(tips, idx, NULL, WOTS_TW_CHAIN_COUNT, k, layer, tree, SL_WOTS_TW_HASH, kp, 0, 0);
     adrs(a, layer, tree, SL_WOTS_TW_PK, kp, 0, 0);
     thash(out, k, a, tips, sizeof tips);
+}
+
+/* =========================== Leaf batches (stateless) =========================== */
+
+/* The leaves of an XMSS tree (WOTS-TW public keys) or of a FORS tree, computed as independent jobs through the
+ * parallel runner, then folded on the calling thread. BATCH_HEIGHT bounds a batch to 2^8 leaves (4 KB of stack). */
+#define BATCH_HEIGHT 8
+#define GROUP 16                          /* FORS leaves per job; inner nodes per batch of independent hashes */
+#if !defined(SHRINCS_GENERIC_THASH) && !defined(SHRINCS_FAULT_TEST)
+#define HASH_BATCH 1                      /* independent hashes go to shr_sha256_many together */
+#endif
+
+typedef struct {
+    const kctx *k;
+    uint8_t *out;                         /* leaf i goes to out + N*i */
+    uint64_t tree;
+    uint32_t first;                       /* index of leaf 0 in its tree */
+    uint32_t count;                       /* leaves in the batch */
+    uint32_t kp;                          /* FORS: key pair (address word 1) */
+    uint8_t layer;
+    int fors;
+} leaves_ctx;
+
+/* XMSS: job i is leaf i. FORS: job i is the leaves GROUP*i .. GROUP*i + GROUP - 1 (fewer at the end): first the
+ * secret values (PRF), then the leaves, each as one batch of independent hashes. */
+static void leaf_job(void *p, uint32_t i, int on_main)
+{
+    const leaves_ctx *c = (const leaves_ctx *)p;
+    if (!c->fors) {
+        uint8_t *out = c->out + N * i;
+        if (on_main) tick();
+        if (aborted) { memset(out, 0, N); return; }
+        wots_tw_pk_gen(out, c->k, c->layer, c->tree, c->first + i);
+        return;
+    }
+    uint32_t i0 = GROUP * i, n = c->count - i0 < GROUP ? c->count - i0 : GROUP, idx0 = c->first + i0;
+    uint8_t *out = c->out + N * i0;
+    if (on_main)
+        for (uint32_t j = 0; j < n; j++)
+            if ((idx0 + j) % FORS_TICK_LEAVES == 0) tick();
+    if (aborted || n == 0) { memset(out, 0, N * n); return; }
+#ifdef HASH_BATCH
+    block b[GROUP];
+    uint8_t sk[GROUP * N];
+    for (uint32_t j = 0; j < n; j++) {
+        adrs(b[j].b, 0, c->tree, SL_FORS_PRF, c->kp, 0, idx0 + j);
+        memcpy(b[j].b + 22, c->k->sk_seed, N);
+        pad_block(b[j].b, 22 + N);
+    }
+    shr_sha256_many(sk, c->k->mid.h, b[0].b, n);
+    for (uint32_t j = 0; j < n; j++) {
+        b[j].b[9] = SL_FORS_TREE;         /* same address apart from the type */
+        memcpy(b[j].b + 22, sk + N * j, N);
+    }
+    shr_sha256_many(out, c->k->mid.h, b[0].b, n);
+    wipe(b, sizeof b[0] * n);
+    wipe(sk, N * n);
+#else
+    for (uint32_t j = 0; j < n; j++) {
+        uint8_t sk[N], a[22];
+        adrs(a, 0, c->tree, SL_FORS_PRF, c->kp, 0, idx0 + j);
+        prf(sk, c->k, a);
+        adrs(a, 0, c->tree, SL_FORS_TREE, c->kp, 0, idx0 + j);
+        thash(out + N * j, c->k, a, sk, N);
+        wipe(sk, N);
+    }
+#endif
+}
+
+static uint32_t leaf_jobs(const leaves_ctx *c)
+{
+    return c->fors ? (c->count + GROUP - 1) / GROUP : c->count;
+}
+
+/* Root of the subtree of height h <= BATCH_HEIGHT over the leaves c->first .. c->first + 2^h - 1. With auth, also the
+ * authentication path of leaf own (inside the subtree) for the heights 0 .. h-1, at auth + N*j. Inner nodes have
+ * the address (layer, tree, type, w1, height, index). */
+static void subtree(uint8_t root[N], const leaves_ctx *in, unsigned h, uint8_t type, uint32_t w1, uint32_t own,
+                    uint8_t *auth)
+{
+    uint8_t buf[N << BATCH_HEIGHT], a[22];
+    leaves_ctx lc = *in, *c = &lc;
+    c->out = buf;
+    c->count = 1u << h;
+    run_jobs(leaf_job, c, leaf_jobs(c));
+    if (aborted) { memset(root, 0, N); if (auth) memset(auth, 0, N * h); return; }
+    for (unsigned l = 0; l < h; l++) {
+        uint32_t base = c->first >> l, pairs = 1u << (h - l - 1);
+        if (auth) memcpy(auth + N * l, buf + N * (((own >> l) - base) ^ 1), N);
+#ifdef HASH_BATCH
+        /* node i of the next level goes to buf + N*i; a batch reads its children before writing, and later batches
+           read from 2*N*i >= N*(i + GROUP), past what was written */
+        (void)a;
+        for (uint32_t i0 = 0; i0 < pairs; i0 += GROUP) {
+            block b[GROUP];
+            uint32_t n = pairs - i0 < GROUP ? pairs - i0 : GROUP;
+            for (uint32_t j = 0; j < n; j++) {
+                adrs(b[j].b, c->layer, c->tree, type, w1, l + 1, (base >> 1) + i0 + j);
+                memcpy(b[j].b + 22, buf + 2 * N * (i0 + j), 2 * N);
+                pad_block(b[j].b, 22 + 2 * N);
+            }
+            shr_sha256_many(buf + N * i0, c->k->mid.h, b[0].b, n);
+        }
+#else
+        for (uint32_t i = 0; i < pairs; i++) {
+            adrs(a, c->layer, c->tree, type, w1, l + 1, (base >> 1) + i);
+            thash(buf + N * i, c->k, a, buf + 2 * N * i, 2 * N);   /* the input is read before out is written */
+        }
+#endif
+    }
+    memcpy(root, buf, N);
 }
 
 /* =========================== XMSS and hypertree (stateless) =========================== */
@@ -435,8 +603,9 @@ static void xmss_node(uint8_t out[N], const kctx *k, uint32_t idx, uint32_t heig
 {
     uint8_t ch[2 * N], a[22];
     if (aborted) { memset(out, 0, N); return; }
-    if (height == 0) {
-        wots_tw_pk_gen(out, k, layer, tree, idx);
+    if (height <= BATCH_HEIGHT) {
+        leaves_ctx c = { k, NULL, tree, idx << height, 0, 0, layer, 0 };
+        subtree(out, &c, height, SL_XMSS_TREE, 0, 0, NULL);
         return;
     }
     xmss_node(ch, k, idx << 1, height - 1, layer, tree);
@@ -457,12 +626,18 @@ static size_t top_slot(unsigned height, uint32_t index)
 static void xmss_sign(uint8_t sig[SPHX_XMSS_SIGNATURE_SIZE], const uint8_t msg[N], const kctx *k, uint32_t kp,
                       uint8_t layer, uint64_t tree, const uint8_t *top)
 {
+    uint8_t *auth = sig + WOTS_TW_CHAINS_SIZE;
     wots_tw_sign(sig, msg, k, layer, tree, kp);
-    for (uint32_t j = 0; j < SPHX_XMSS_HEIGHT; j++) {
-        uint8_t *out = sig + WOTS_TW_CHAINS_SIZE + N * j;
-        if (top) memcpy(out, top + N * top_slot(j, (kp >> j) ^ 1), N);
-        else xmss_node(out, k, (kp >> j) ^ 1, j, layer, tree);
+    if (top) {
+        for (uint32_t j = 0; j < SPHX_XMSS_HEIGHT; j++) memcpy(auth + N * j, top + N * top_slot(j, (kp >> j) ^ 1), N);
+        return;
     }
+    /* the batch around kp gives the lower path nodes, one batch per higher sibling the others */
+    unsigned hb = SPHX_XMSS_HEIGHT < BATCH_HEIGHT ? SPHX_XMSS_HEIGHT : BATCH_HEIGHT;
+    uint8_t root[N];
+    leaves_ctx c = { k, NULL, tree, (kp >> hb) << hb, 0, 0, layer, 0 };
+    subtree(root, &c, hb, SL_XMSS_TREE, 0, kp, auth);
+    for (uint32_t j = hb; j < SPHX_XMSS_HEIGHT; j++) xmss_node(auth + N * j, k, (kp >> j) ^ 1, j, layer, tree);
 }
 
 static void xmss_pk_from_sig(uint8_t out[N], uint32_t kp, const uint8_t *sig, const uint8_t msg[N], const kctx *k,
@@ -481,18 +656,32 @@ static void xmss_pk_from_sig(uint8_t out[N], uint32_t kp, const uint8_t *sig, co
 }
 
 /* top: the top tree cache or NULL. The top layer has a single tree (tree index 0), the same for every signature. */
-static void hypertree_sign(uint8_t *sig, const uint8_t msg_in[N], const kctx *k, uint64_t tree, uint32_t leaf,
-                           const uint8_t *top)
+static int mid_tree_ok(const uint8_t *tc, const kctx *k, uint32_t t, const uint8_t *top);
+
+/* top: the top tree cache or NULL; mid: the middle cache (shrincs_set_mid_cache) or NULL, used only with top. The
+ * root the signature leads to goes to root. 0 if the middle cache's tree fails its check (nothing signed with the
+ * top layer's one-time key then), else 1. */
+static int hypertree_sign(uint8_t *sig, uint8_t root[N], const uint8_t msg_in[N], const kctx *k, uint64_t tree,
+                          uint32_t leaf, const uint8_t *top, const uint8_t *mid)
 {
     uint8_t msg[N];
     memcpy(msg, msg_in, N);
     for (uint8_t j = 0; j < SPHX_LAYER_COUNT; j++) {
         uint8_t *ls = sig + (size_t)j * SPHX_XMSS_SIGNATURE_SIZE;
-        xmss_sign(ls, msg, k, leaf, j, tree, j == SPHX_LAYER_COUNT - 1 ? top : NULL);
+        const uint8_t *cache = NULL;
+        if (j == SPHX_LAYER_COUNT - 1) cache = top;
+        if (j == SPHX_LAYER_COUNT - 2 && top && mid) {
+            cache = mid + SHRINCS_MID_TREE_BYTES * (size_t)tree;
+            /* the next layer's one-time key signs this tree's root: check the tree against the top cache first */
+            if (!mid_tree_ok(cache, k, (uint32_t)tree, top)) return 0;
+        }
+        xmss_sign(ls, msg, k, leaf, j, tree, cache);
         xmss_pk_from_sig(msg, leaf, ls, msg, k, j, tree);
         leaf = (uint32_t)(tree & ((1u << SPHX_XMSS_HEIGHT) - 1));
         tree >>= SPHX_XMSS_HEIGHT;
     }
+    memcpy(root, msg, N);
+    return 1;
 }
 
 static int hypertree_verify(const uint8_t msg_in[N], const uint8_t *sig, const kctx *k, uint64_t tree,
@@ -513,14 +702,10 @@ static int hypertree_verify(const uint8_t msg_in[N], const uint8_t *sig, const k
 static void fors_node(uint8_t out[N], const kctx *k, uint32_t idx, uint32_t height, uint64_t tree, uint32_t kp)
 {
     uint8_t ch[2 * N], a[22];
-    if (aborted || (height == FORS_TICK_HEIGHT && tick())) { memset(out, 0, N); return; }
-    if (height == 0) {
-        uint8_t sk[N];
-        adrs(a, 0, tree, SL_FORS_PRF, kp, 0, idx);
-        prf(sk, k, a);
-        adrs(a, 0, tree, SL_FORS_TREE, kp, 0, idx);
-        thash(out, k, a, sk, N);
-        wipe(sk, N);
+    if (aborted) { memset(out, 0, N); return; }
+    if (height <= BATCH_HEIGHT) {
+        leaves_ctx c = { k, NULL, tree, idx << height, 0, kp, 0, 1 };
+        subtree(out, &c, height, SL_FORS_TREE, kp, 0, NULL);
         return;
     }
     fors_node(ch, k, idx << 1, height - 1, tree, kp);
@@ -539,8 +724,12 @@ static void fors_sign(uint8_t *sig, const uint8_t md[FORS_DIGEST_SIZE], const kc
         adrs(a, 0, tree, SL_FORS_PRF, kp, 0, ti);
         prf(sig, k, a);
         sig += N;
-        for (uint32_t j = 0; j < SPHX_FORS_HEIGHT; j++, sig += N)
-            fors_node(sig, k, (ti >> j) ^ 1, j, tree, kp);
+        unsigned hb = SPHX_FORS_HEIGHT < BATCH_HEIGHT ? SPHX_FORS_HEIGHT : BATCH_HEIGHT;
+        uint8_t root[N];
+        leaves_ctx c = { k, NULL, tree, (ti >> hb) << hb, 0, kp, 0, 1 };
+        subtree(root, &c, hb, SL_FORS_TREE, kp, ti, sig);
+        for (uint32_t j = hb; j < SPHX_FORS_HEIGHT; j++) fors_node(sig + N * j, k, (ti >> j) ^ 1, j, tree, kp);
+        sig += N * SPHX_FORS_HEIGHT;
     }
 }
 
@@ -581,17 +770,20 @@ static void slh_digest(uint8_t md[FORS_DIGEST_SIZE], uint64_t *tree, uint32_t *l
                        ((1u << SPHX_XMSS_HEIGHT) - 1));
 }
 
-static void slh_dsa_sign(uint8_t *sig, const bmsg *m, const kctx *k, const uint8_t sk_prf[N],
-                         const uint8_t sl_root[N], const uint8_t *opt_rand, const uint8_t *top)
+/* 1 if the signature leads to sl_root. Without caches the root is not compared (as before: nothing read from
+ * storage could have changed it). */
+static int slh_dsa_sign(uint8_t *sig, const bmsg *m, const kctx *k, const uint8_t sk_prf[N],
+                        const uint8_t sl_root[N], const uint8_t *opt_rand, const uint8_t *top, const uint8_t *mid)
 {
-    uint8_t md[FORS_DIGEST_SIZE], fpk[N];
+    uint8_t md[FORS_DIGEST_SIZE], fpk[N], root[N];
     uint64_t tree;
     uint32_t leaf;
     prf_msg_sl(sig, sk_prf, opt_rand ? opt_rand : k->pk_seed, m);
     slh_digest(md, &tree, &leaf, sig, k->pk_seed, sl_root, m);
     fors_sign(sig + N, md, k, tree, leaf);
     fors_pk_from_sig(fpk, sig + N, md, k, tree, leaf);
-    hypertree_sign(sig + N + FORS_SIGNATURE_SIZE, fpk, k, tree, leaf, top);
+    if (!hypertree_sign(sig + N + FORS_SIGNATURE_SIZE, root, fpk, k, tree, leaf, top, mid)) return 0;
+    return aborted || !top || memcmp(root, sl_root, N) == 0;
 }
 
 /* ---- Top tree cache (our addition, the stateless counterpart of the FXMSS node cache further down): the top layer
@@ -604,12 +796,35 @@ static void slh_dsa_sign(uint8_t *sig, const bmsg *m, const kctx *k, const uint8
 
 /* Recomputes the internal nodes from the leaves in the cache and returns the root in out. With fill (the same cache,
  * writable) it stores them; with fill NULL the stored ones must equal the recomputed ones (returns 0 otherwise). */
-static int top_fold(uint8_t out[N], const uint8_t *cache, uint8_t *fill, const kctx *k)
+static int tree_fold(uint8_t out[N], const uint8_t *cache, uint8_t *fill, const kctx *k, uint8_t layer,
+                     uint64_t tree)
 {
-    uint8_t a[22], node[N];
+    uint8_t node[N];
     for (unsigned h = 1; h <= SPHX_XMSS_HEIGHT; h++) {
-        for (uint32_t i = 0; i < (1u << (SPHX_XMSS_HEIGHT - h)); i++) {
-            adrs(a, SPHX_LAYER_COUNT - 1, 0, SL_XMSS_TREE, 0, h, i);
+        uint32_t cnt = 1u << (SPHX_XMSS_HEIGHT - h);
+#ifdef HASH_BATCH
+        /* the nodes of a level are independent: GROUP at a time through shr_sha256_many */
+        for (uint32_t i0 = 0; i0 < cnt; i0 += GROUP) {
+            block b[GROUP];
+            uint8_t nodes[GROUP * N];
+            uint32_t n = cnt - i0 < GROUP ? cnt - i0 : GROUP;
+            for (uint32_t j = 0; j < n; j++) {
+                adrs(b[j].b, layer, tree, SL_XMSS_TREE, 0, h, i0 + j);
+                memcpy(b[j].b + 22, cache + N * top_slot(h - 1, 2 * (i0 + j)), 2 * N);   /* adjacent children */
+                pad_block(b[j].b, 22 + 2 * N);
+            }
+            shr_sha256_many(nodes, k->mid.h, b[0].b, n);
+            for (uint32_t j = 0; j < n; j++) {
+                if (h == SPHX_XMSS_HEIGHT) { memcpy(node, nodes, N); break; }
+                size_t slot = N * top_slot(h, i0 + j);
+                if (fill) memcpy(fill + slot, nodes + N * j, N);
+                else if (memcmp(cache + slot, nodes + N * j, N)) return 0;
+            }
+        }
+#else
+        uint8_t a[22];
+        for (uint32_t i = 0; i < cnt; i++) {
+            adrs(a, layer, tree, SL_XMSS_TREE, 0, h, i);
             thash(node, k, a, cache + N * top_slot(h - 1, 2 * i), 2 * N);   /* both children are adjacent */
             if (h < SPHX_XMSS_HEIGHT) {
                 size_t slot = N * top_slot(h, i);
@@ -617,6 +832,7 @@ static int top_fold(uint8_t out[N], const uint8_t *cache, uint8_t *fill, const k
                 else if (memcmp(cache + slot, node, N)) return 0;
             }
         }
+#endif
     }
     memcpy(out, node, N);
     return 1;
@@ -628,9 +844,9 @@ int shrincs_top_cache_build(uint8_t cache[SHRINCS_TOP_CACHE_BYTES], const uint8_
     kctx k;
     aborted = 0;
     kctx_init(&k, seckey + 32, seckey);
-    for (uint32_t i = 0; i < (1u << SPHX_XMSS_HEIGHT); i++)
-        wots_tw_pk_gen(cache + N * top_slot(0, i), &k, SPHX_LAYER_COUNT - 1, 0, i);
-    top_fold(root, cache, cache, &k);
+    leaves_ctx c = { &k, cache + N * top_slot(0, 0), 0, 0, 1u << SPHX_XMSS_HEIGHT, 0, SPHX_LAYER_COUNT - 1, 0 };
+    run_jobs(leaf_job, &c, leaf_jobs(&c));    /* the leaves are adjacent in the cache */
+    tree_fold(root, cache, cache, &k, SPHX_LAYER_COUNT - 1, 0);
     wipe(&k, sizeof k);
     if (aborted) { wipe(cache, SHRINCS_TOP_CACHE_BYTES); return SHRINCS_ERR_ABORT; }
     return memcmp(root, seckey + 48, N) ? SHRINCS_ERR_CACHE : SHRINCS_OK;
@@ -641,8 +857,69 @@ int shrincs_top_cache_check(const uint8_t cache[SHRINCS_TOP_CACHE_BYTES], const 
     uint8_t root[N];
     kctx k;
     kctx_init(&k, pubkey, NULL);
-    if (!top_fold(root, cache, NULL, &k)) return 0;
+    if (!tree_fold(root, cache, NULL, &k, SPHX_LAYER_COUNT - 1, 0)) return 0;
     return memcmp(root, pubkey + 16, N) == 0;
+}
+
+/* ---- Middle cache (experiment, 2026-12-13): every tree of the second-highest layer, same layout per tree as the top
+ * tree cache. Unlike the top tree cache it feeds a value that a one-time key signs (the tree's root, signed by the
+ * top layer), so each tree is checked before that: its nodes against its leaves, and its root against the top
+ * layer's one-time public key in the (checked) top tree cache, by signing the root and recovering the key. ---- */
+#if SHRINCS_MID_TREE_BYTES != SHRINCS_TOP_CACHE_BYTES || SHRINCS_MID_TREES != (1u << SPHX_XMSS_HEIGHT)
+#error "middle cache sizes out of sync with shrincs.h"
+#endif
+static const uint8_t *mid_cache;
+
+void shrincs_set_mid_cache(const uint8_t *cache)
+{
+    mid_cache = cache;
+}
+
+static int mid_tree_ok(const uint8_t *tc, const kctx *k, uint32_t t, const uint8_t *top)
+{
+    uint8_t root[N], ws[WOTS_TW_CHAINS_SIZE], pk[N];
+    int ok = tree_fold(root, tc, NULL, k, SPHX_LAYER_COUNT - 2, t);
+    if (ok) {
+        wots_tw_sign(ws, root, k, SPHX_LAYER_COUNT - 1, 0, t);
+        wots_tw_pk_from_sig(pk, ws, root, k, SPHX_LAYER_COUNT - 1, 0, t);
+        ok = memcmp(pk, top + N * top_slot(0, t), N) == 0;
+        wipe(ws, sizeof ws);
+    }
+    return ok && !aborted;
+}
+
+int shrincs_mid_cache_build(uint8_t *cache, const uint8_t seckey[SHRINCS_SECKEY_BYTES], uint32_t first,
+                            uint32_t count)
+{
+    kctx k;
+    uint8_t root[N];
+    if (first > SHRINCS_MID_TREES || count > SHRINCS_MID_TREES - first) return SHRINCS_ERR_ARG;
+    aborted = 0;
+    kctx_init(&k, seckey + 32, seckey);
+    for (uint32_t t = first; t < first + count && !aborted; t++) {
+        uint8_t *tc = cache + SHRINCS_MID_TREE_BYTES * (size_t)t;
+        leaves_ctx c = { &k, tc + N * top_slot(0, 0), t, 0, 1u << SPHX_XMSS_HEIGHT, 0, SPHX_LAYER_COUNT - 2, 0 };
+        run_jobs(leaf_job, &c, leaf_jobs(&c));
+        tree_fold(root, tc, tc, &k, SPHX_LAYER_COUNT - 2, t);
+    }
+    wipe(&k, sizeof k);
+    if (aborted) { wipe(cache + SHRINCS_MID_TREE_BYTES * (size_t)first, SHRINCS_MID_TREE_BYTES * (size_t)count);
+                   return SHRINCS_ERR_ABORT; }
+    return SHRINCS_OK;
+}
+
+int shrincs_mid_cache_check(const uint8_t *cache, const uint8_t seckey[SHRINCS_SECKEY_BYTES],
+                            const uint8_t top_cache[SHRINCS_TOP_CACHE_BYTES], uint32_t first, uint32_t count)
+{
+    kctx k;
+    int ok = 1;
+    if (first > SHRINCS_MID_TREES || count > SHRINCS_MID_TREES - first) return 0;
+    aborted = 0;
+    kctx_init(&k, seckey + 32, seckey);
+    for (uint32_t t = first; t < first + count && ok; t++)
+        ok = mid_tree_ok(cache + SHRINCS_MID_TREE_BYTES * (size_t)t, &k, t, top_cache);
+    wipe(&k, sizeof k);
+    return ok;
 }
 
 static int slh_dsa_verify(const bmsg *m, const uint8_t *sig, size_t siglen, const kctx *k,
@@ -659,16 +936,6 @@ static int slh_dsa_verify(const bmsg *m, const uint8_t *sig, size_t siglen, cons
 
 /* =========================== WOTS+C and FXMSS (stateful) =========================== */
 
-static void wots_c_chain(uint8_t node[N], unsigned start, unsigned stop, const kctx *k, uint8_t height,
-                         uint64_t index, uint32_t chain)
-{
-    uint8_t a[22];
-    for (unsigned j = start; j < stop; j++) {
-        adrs(a, height, index, SF_WOTS_C_HASH, 0, chain, j);
-        thash(node, k, a, node, N);
-    }
-}
-
 /* wots_c_map_digest: 1 if counter yields the constant sum, indexes in idx */
 static int wots_c_map(uint16_t idx[WOTS_C_CHAIN_COUNT], const kctx *k, const uint8_t digest[32], uint8_t height,
                       uint64_t index, uint16_t counter)
@@ -681,21 +948,18 @@ static int wots_c_map(uint16_t idx[WOTS_C_CHAIN_COUNT], const kctx *k, const uin
     return sum == WOTS_C_CONSTANT_SUM;
 }
 
-static void wots_c_prf_adrs(uint8_t a[22], uint8_t height, uint64_t index, int balanced, uint8_t depth,
-                            uint32_t chain)
+/* word 1 of the WOTS+C PRF address (chain i in word 2, 0 in word 3) */
+static uint32_t wots_c_prf_w1(int balanced, uint8_t depth)
 {
-    adrs(a, height, index, SF_WOTS_C_PRF, ((uint32_t)(balanced ? 1 : 0) << 24) + ((uint32_t)depth << 16), chain, 0);
+    return ((uint32_t)(balanced ? 1 : 0) << 24) + ((uint32_t)depth << 16);
 }
 
 static void wots_c_pk_gen(uint8_t out[N], const kctx *k, uint8_t height, uint64_t index, int balanced, uint8_t depth)
 {
     uint8_t tips[WOTS_C_CHAINS_SIZE], a[22];
     if (tick()) { memset(out, 0, N); return; }
-    for (uint32_t i = 0; i < WOTS_C_CHAIN_COUNT; i++) {
-        wots_c_prf_adrs(a, height, index, balanced, depth, i);
-        prf(tips + N * i, k, a);
-        wots_c_chain(tips + N * i, 0, W_MAX, k, height, index, i);
-    }
+    chains(tips, NULL, NULL, WOTS_C_CHAIN_COUNT, k, height, index, SF_WOTS_C_HASH, 0, SF_WOTS_C_PRF,
+           wots_c_prf_w1(balanced, depth));
     adrs(a, height, index, SF_WOTS_C_PK, 0, 0, 0);
     thash(out, k, a, tips, sizeof tips);
 }
@@ -704,19 +968,14 @@ static int wots_c_sign(uint8_t *sig, const uint8_t digest[32], const kctx *k, ui
                        int balanced, uint8_t depth)
 {
     uint16_t idx[WOTS_C_CHAIN_COUNT];
-    uint8_t a[22];
     uint32_t ctr;
     for (ctr = 0; ctr < 0x10000; ctr++)
         if (wots_c_map(idx, k, digest, height, index, (uint16_t)ctr)) break;
     if (ctr == 0x10000) return SHRINCS_ERR_GRIND;
     sig[0] = (uint8_t)(ctr >> 8);
     sig[1] = (uint8_t)ctr;
-    for (uint32_t i = 0; i < WOTS_C_CHAIN_COUNT; i++) {
-        uint8_t *s = sig + 2 + N * i;
-        wots_c_prf_adrs(a, height, index, balanced, depth, i);
-        prf(s, k, a);
-        wots_c_chain(s, 0, idx[i], k, height, index, i);
-    }
+    chains(sig + 2, NULL, idx, WOTS_C_CHAIN_COUNT, k, height, index, SF_WOTS_C_HASH, 0, SF_WOTS_C_PRF,
+           wots_c_prf_w1(balanced, depth));
     return SHRINCS_OK;
 }
 
@@ -729,8 +988,7 @@ static int wots_c_pk_from_sig(uint8_t out[N], const uint8_t *sig, const uint8_t 
     uint16_t ctr = (uint16_t)((sig[0] << 8) | sig[1]);
     if (!wots_c_map(idx, k, digest, height, index, ctr)) return 0;
     memcpy(tips, sig + 2, sizeof tips);
-    for (uint32_t i = 0; i < WOTS_C_CHAIN_COUNT; i++)
-        wots_c_chain(tips + N * i, idx[i], W_MAX, k, height, index, i);
+    chains(tips, idx, NULL, WOTS_C_CHAIN_COUNT, k, height, index, SF_WOTS_C_HASH, 0, 0, 0);
     adrs(a, height, index, SF_WOTS_C_PK, 0, 0, 0);
     thash(out, k, a, tips, sizeof tips);
     return 1;
@@ -1028,9 +1286,10 @@ int shrincs_sign_caches(uint8_t *sig, size_t *siglen, const uint8_t *msg, size_t
     if (!leaf_select(&leaf_index, &leaf_height, structure, state_ctr)) {
         m.root = sf_root;                       /* bind the stateless signature to the stateful keypair */
         sig[0] = FXMSS_HEIGHT;
-        slh_dsa_sign(sig + 1, &m, &k, sk_prf, sl_root, opt_rand, top_cache);
+        int ok = slh_dsa_sign(sig + 1, &m, &k, sk_prf, sl_root, opt_rand, top_cache, mid_cache);
         wipe(&k, sizeof k);
         if (aborted) { wipe(sig, SHRINCS_SL_SIG_BYTES); return SHRINCS_ERR_ABORT; }
+        if (!ok) { wipe(sig, SHRINCS_SL_SIG_BYTES); return SHRINCS_ERR_CACHE; }
         *siglen = SHRINCS_SL_SIG_BYTES;
         return SHRINCS_OK;
     }
@@ -1192,7 +1451,7 @@ int shrincs_slhdsa_sign(uint8_t *sig, const uint8_t sk[4 * N], const uint8_t *ms
     if (ctxlen > SHRINCS_CTX_BYTES_MAX) return SHRINCS_ERR_ARG;
     m.ctx = ctx; m.ctxlen = ctxlen; m.root = NULL; m.msg = msg; m.msglen = msglen;
     kctx_init(&k, sk + 2 * N, sk);
-    slh_dsa_sign(sig, &m, &k, sk + N, sk + 3 * N, addrnd, NULL);
+    (void)slh_dsa_sign(sig, &m, &k, sk + N, sk + 3 * N, addrnd, NULL, NULL);
     wipe(&k, sizeof k);
     return SHRINCS_OK;
 }

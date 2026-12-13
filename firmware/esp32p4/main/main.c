@@ -1,11 +1,12 @@
 /*
- * shrincs-c test firmware for the ESP32-P4 (README.md in this folder). One of four programs, chosen at build time:
+ * shrincs-c test firmware for the ESP32-P4 (README.md in this folder). One of five programs, chosen at build time:
  *   measure  (measure.c)  keygen, sign and verify against the reference vectors, timed, with software SHA-256 and
  *                         with the SHA peripheral; prints lines starting with "SHRINCS ".
  *   tearing  (tearing.c)  store-then-sign against a monotonic counter on I2C, for the power-cut test in the
  *                         emulator; prints lines starting with "SHRINCS st ".
  *   checked  (checked.c)  cost of shrincs_sign_checked against the plain signature; lines "SHRINCS ck ".
  *   progress (progress.c) cost of the progress callback with the task watchdog on; lines "SHRINCS pg ".
+ *   midcache (midcache.c) stateless signing with the middle cache (experiment); lines "SHRINCS mc ".
  * Test keys only. Lab use only; this is not a signing device.
  * Copyright (c) 2026 21 Fruits. MIT License.
  */
@@ -17,6 +18,7 @@ void measure_task(void *arg);
 void tearing_task(void *arg);
 void checked_task(void *arg);   /* checked.c, only with -DSHRINCS_FW_MODE=checked */
 void progress_task(void *arg);  /* progress.c, only with -DSHRINCS_FW_MODE=progress */
+void midcache_task(void *arg);  /* midcache.c, only with -DSHRINCS_FW_MODE=midcache */
 
 void app_main(void)
 {
@@ -26,8 +28,13 @@ void app_main(void)
 #if !SHRINCS_FW_PROGRESS
     esp_task_wdt_deinit();
 #endif
-#if SHRINCS_FW_MEASURE
+#if SHRINCS_FW_MEASURE && SHRINCS_FW_DUAL
+    /* the peripheral stays on core 0, the worker of sha_hw_dual runs on core 1 */
+    xTaskCreatePinnedToCore(measure_task, "measure", 16 * 1024, NULL, 5, NULL, 0);
+#elif SHRINCS_FW_MEASURE
     xTaskCreate(measure_task, "measure", 16 * 1024, NULL, 5, NULL);
+#elif SHRINCS_FW_MIDCACHE
+    xTaskCreatePinnedToCore(midcache_task, "midcache", 16 * 1024, NULL, 5, NULL, 0);
 #elif SHRINCS_FW_CHECKED
     xTaskCreate(checked_task, "checked", 16 * 1024, NULL, 5, NULL);
 #elif SHRINCS_FW_PROGRESS

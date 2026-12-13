@@ -82,13 +82,34 @@ int shrincs_sign_cached(uint8_t *sig, size_t *siglen, const uint8_t *msg, size_t
  * layer's authentication path instead of recomputing it (one of five layers; same signatures). Like the node cache
  * it holds public values only and may live in untrusted storage; check it with shrincs_top_cache_check before use.
  * Only path nodes are taken from it. The values the one-time keys sign are always recomputed, so a wrong cache
- * gives an invalid signature but cannot make a one-time key sign two different values. */
+ * cannot make a one-time key sign two different values; signing with it compares the resulting root with the
+ * public key and returns SHRINCS_ERR_CACHE (output wiped) instead of an invalid signature. */
 #define SHRINCS_TOP_CACHE_BYTES 16352
 int shrincs_top_cache_build(uint8_t cache[SHRINCS_TOP_CACHE_BYTES], const uint8_t seckey[SHRINCS_SECKEY_BYTES]);
 /* 1 if every node in the cache is consistent and the root equals the public key's sl_root, else 0. */
 int shrincs_top_cache_check(const uint8_t cache[SHRINCS_TOP_CACHE_BYTES], const uint8_t pubkey[SHRINCS_PUBKEY_BYTES]);
+/* Middle cache (experiment, 2026-12-13): all SHRINCS_MID_TREES trees of the second-highest layer of the hypertree,
+ * SHRINCS_MID_TREE_BYTES each in the layout of the top tree cache (about 8.4 MB in all), so that stateless signing
+ * reads that layer's authentication path as well. The root of such a tree is signed by a one-time key of the top
+ * layer, so a wrong cache could make that key sign a wrong value: signing therefore checks the tree it uses (nodes
+ * against leaves, root against the top tree cache, about 1350 compressions) and fails with SHRINCS_ERR_CACHE
+ * before anything is signed with the top layer; it also compares the resulting root with the public key.
+ * shrincs_mid_cache_build fills trees first .. first+count-1 (the cache argument is the whole array; parts may be
+ * built separately), shrincs_mid_cache_check checks them against a top tree cache that was checked with
+ * shrincs_top_cache_check (1 if all are right). shrincs_set_mid_cache installs the cache for stateless signing with
+ * a top tree cache (shrincs_sign_caches, shrincs_sign_checked); NULL (default) turns it off. Global setting. */
+#define SHRINCS_MID_TREES 512u
+#define SHRINCS_MID_TREE_BYTES 16352u
+#define SHRINCS_MID_CACHE_BYTES ((size_t)SHRINCS_MID_TREES * SHRINCS_MID_TREE_BYTES)
+int shrincs_mid_cache_build(uint8_t *cache, const uint8_t seckey[SHRINCS_SECKEY_BYTES], uint32_t first,
+                            uint32_t count);
+int shrincs_mid_cache_check(const uint8_t *cache, const uint8_t seckey[SHRINCS_SECKEY_BYTES],
+                            const uint8_t top_cache[SHRINCS_TOP_CACHE_BYTES], uint32_t first, uint32_t count);
+void shrincs_set_mid_cache(const uint8_t *cache);
+
 /* As shrincs_sign_cached, with the top tree cache for the stateless path; top_cache may be NULL. The stateful path
- * does not read it. It is NOT checked here. */
+ * does not read it. It is NOT checked here. With a top tree cache the signature's root is compared with the public
+ * key (SHRINCS_ERR_CACHE, output wiped, if they differ). */
 int shrincs_sign_caches(uint8_t *sig, size_t *siglen, const uint8_t *msg, size_t msglen, const uint8_t *ctx,
                         size_t ctxlen, const uint8_t seckey[SHRINCS_SECKEY_BYTES], const uint64_t *state_ctr,
                         const uint8_t opt_rand[16], const uint8_t *cache, size_t cachelen,
@@ -120,6 +141,17 @@ int shrincs_hash_selftest(void);
  * same with and without a callback. Global setting, like the SHA-256 hooks: one computation at a time. */
 typedef int (*shrincs_progress_fn)(void *user);
 void shrincs_set_progress(shrincs_progress_fn f, void *user);
+
+/* Optional parallel runner for a device with more than one core. The library hands it independent jobs (the leaves
+ * of XMSS and FORS subtrees in stateless signing, key generation and the top tree cache, up to 512 at a time): it
+ * must call job(ctx, i, on_main) once for every i in 0 .. count-1, in any order and on any core, with on_main
+ * nonzero only on the calling thread, and return when all calls have finished. Jobs hash through sha256.c, so every
+ * hook installed there must be safe on each core that runs jobs, and shr_sha256_compressions may then miss a few
+ * counts. Only jobs on the calling thread call the progress callback. NULL (the default) runs the jobs in order on the calling thread; the
+ * outputs are the same either way. Global setting, like the SHA-256 hooks. */
+typedef void (*shrincs_job_fn)(void *ctx, uint32_t i, int on_main);
+typedef void (*shrincs_parallel_fn)(shrincs_job_fn job, void *ctx, uint32_t count);
+void shrincs_set_parallel(shrincs_parallel_fn f);
 
 #ifdef SHRINCS_SLH_DSA_128S
 /* Test builds only (make test-slhdsa): FIPS 205 SLH-DSA-SHA2-128s, pure external interface. */

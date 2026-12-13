@@ -1,12 +1,15 @@
 # Test firmware for the ESP32-P4
 
 Runs the SHRINCS code of this repository (`src/`, unchanged) on an ESP32-P4: on a board, or without hardware in
-Espressif's emulator. It contains two programs, chosen at build time:
+Espressif's emulator. It contains these programs, chosen at build time:
 
 | Program | What it does | Output |
 |---|---|---|
 | `measure` (default) | Keygen, sign and verify against the SHRINCS reference values, timed, once with software SHA-256 and once with the chip's SHA peripheral; also with the node cache. Then each case again with random messages (5 runs by default), for min / median / max, since the time depends on the grinding counter and, stateless, on the message | lines `SHRINCS ...`, evaluated by `evaluate_measure.py` |
 | `tearing` | Store-then-sign: a stateful signer that takes its leaf index from a monotonic counter on I2C. For the power-cut test in the emulator | lines `SHRINCS st ...`, evaluated by `evaluate_tearing.py` |
+| `checked` | Cost of `shrincs_sign_checked` against the plain signature (below) | lines `SHRINCS ck ...` |
+| `progress` | The progress callback with the task watchdog on (below) | lines `SHRINCS pg ...` |
+| `midcache` | Stateless signing with the middle cache (an experiment, 8.4 MB in PSRAM), both cores (below) | lines `SHRINCS mc ...` |
 
 **This is test firmware, not a signing device.**
 - All keys are public test values.
@@ -25,8 +28,14 @@ idf.py -B build-o2 -DSDKCONFIG=build-o2/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfi
                                                      # measure, compiled with -O2
 idf.py -B build-generic -DSDKCONFIG=build-generic/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.o2" -DSHRINCS_FW_GENERIC=1 build
                                                      # measure, -O2, comparison build (general hash path, below)
+idf.py -B build-dual -DSDKCONFIG=build-dual/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.o2" -DSHRINCS_FW_DUAL=1 build
+                                                     # measure, -O2, the SHA peripheral runs on both cores (below)
 idf.py -B build-checked -DSDKCONFIG=build-checked/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.o2" -DSHRINCS_FW_MODE=checked build
                                                      # cost of shrincs_sign_checked, -O2 (checked.c, below)
+idf.py -B build-progress -DSDKCONFIG=build-progress/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.o2" -DSHRINCS_FW_MODE=progress build
+                                                     # progress callback with the task watchdog on (progress.c)
+idf.py -B build-mid -DSDKCONFIG=build-mid/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.o2" -DSHRINCS_FW_MODE=midcache build
+                                                     # middle cache, both cores, -O2 (midcache.c, below)
 idf.py -B build-tearing -DSHRINCS_FW_MODE=tearing build
 idf.py -B build-wrong   -DSHRINCS_FW_MODE=tearing_wrong_order build   # negative control: sign before incrementing
 idf.py -B build-nohwm   -DSHRINCS_FW_MODE=tearing_no_hwm build        # negative control: no high-water mark
@@ -42,7 +51,16 @@ in, 4 words of digest out. The self-test at start checks on the chip that the pe
 comparison build (`-DSHRINCS_FW_GENERIC=1`) sends every hash through the general streaming code and the SHA core API
 of ESP-IDF instead, as the firmware did before 2026-12-09. Both give the same signatures and the same number of
 compressions; the builds exist to measure the difference in time on a board. The start line of the log names the
-path (`hash one-block` or `hash generic`).
+path (`hash one-block`, `hash one-block-dual` or `hash generic`).
+
+**Chains, batches and the second core (since 2026-12-13).** `sha_hw.c` also takes whole WOTS chains
+(`shr_sha256_set_chains`) and batches of independent short hashes (`shr_sha256_set_many`) and runs two of them in
+turn: while the peripheral hashes one block, the firmware writes the words of the next one, then the 8 state words
+once the hash is done. We found on the chip that the peripheral takes the message block when a hash starts; the
+self-test at start compares chains and batches with software. With `-DSHRINCS_FW_DUAL=1`, `sha_hw_dual()` starts a
+worker on core 1 and installs it as the library's parallel runner (`shrincs_set_parallel`): the worker takes leaf
+jobs while at least 4 are left (`sha_hw_set_slow_ratio`), hashing in software, while core 0 keeps the peripheral;
+every hook checks the core and falls back to software on core 1. The measuring task is pinned to core 0.
 
 **With a secure element on the same chip (e.g. an NXP SE05x over SCP03):** on the ESP32-P4 the SHA and AES
 peripherals share one lock in ESP-IDF (`esp_security/src/esp_crypto_lock.c` in v6.1.1, "sharing a reserved GDMA
@@ -207,7 +225,121 @@ The faster firmware signs more between two cuts: in the forbidden-order control 
 after 85 of the 100 planned cuts and switched to the stateless path, so the model had nothing left to cut; we
 stopped the run there. In the deleted-counter run the counter was gone before more than one cut was due.
 
-### On a board (Waveshare ESP32-P4-Pico)
+### On a board, 2026-12-13: chains, batches, two cores
+
+Same board (Waveshare ESP32-P4-Pico, chip revision v3.2, 400 MHz, ESP-IDF 6.1.1, GCC 15.2.0, hash code `-O3` from
+internal RAM, end-of-stack watchpoint off), library with the chain and batch hooks, the parallel runner, the unrolled
+software SHA-256 and the middle cache (main README, *Faster on a device* and *Middle cache*). Times from `esp_timer`,
+median of 5 runs with random messages. Every key and signature matched the authors' reference, every altered copy was
+rejected, the self-test (now also chains and batches against software) passed; each run reported 0 errors.
+
+| Stateless signature | `-Og` | `-O2` | `-O2`, two cores | `-O2`, two cores, middle cache |
+|---|---|---|---|---|
+| without caches | 2.784 s | 2.790 s | **2.304 s** | – |
+| with the top tree cache | 2.314 s | 2.318 s | **1.921 s** | **1.542 s** |
+| software SHA-256 only, without caches | 12.14 s | 12.15 s | – | – |
+
+- Before (2026-12-10, below): 4.11 s without caches, 3.42 s with the top tree cache, 16.0 s in software. The
+  comparison build with the general hash path (`SHRINCS_FW_GENERIC=1`, `-O2`) takes 9.59 s, as before.
+- Key generation `authors-uxmss-5`: 476 ms on one core, 388 ms on two (only the stateless root runs in parallel).
+- Stateful signing and verifying are about as before (with the node cache 0.5 to 0.8 ms); their few hashes do not
+  gain from batching.
+- Stack used by the measuring task: 13 304 of 16 384 bytes (4 232 before): the batch buffers (up to 16 blocks of 64
+  bytes) and a 4 KB leaf buffer. The worker on core 1 has 8 KB.
+- **Load split** (program `midcache`, median of 5): the worker takes a job only while at least *r* are left.
+  *r* = 2 to 5 gave the same times (1.542 s with both caches), 6 took 1.555 s, 8 1.560 s, 12 1.591 s; the default
+  is 4.
+- **Middle cache** (program `midcache`, vector `measure-u31-stateless`): building all 512 trees took 196.5 s on two
+  cores, checking them 1.08 s; signing 1.542 s instead of 1.924 s with the top tree cache alone (median of 5, each
+  signature verified and equal to the one without the middle cache). With one byte flipped in a leaf or an inner
+  node of every tree, the check failed and signing returned `SHRINCS_ERR_CACHE` with the output wiped; flipped back,
+  it signed correctly again.
+- Apps (`shrincs_fw.bin`, SHA-256) built from this repository's state: `build`
+  08119ab9c88d9b401171c2cb9bd901afc9c87fb7d05af0aeb352b90731b2b77b,
+  `build-o2` 77a42b91e8ba9cc4ee16e7cc968cce3b2e46991e37ee66c7aa4fdb8bfaa7118e,
+  `build-generic` 8c67d0a734cab7e2195ee228adca3ba819186ee237c159e743fc7e01ee14d59f,
+  `build-dual` 4f48a3b3db115a4f9de09e7eb485cd99066ef2d8fe0afc54bcf3d3d60304ed30,
+  `build-mid` 6adca9c4f20a1bfbbbd4ca1e222109f2224eb241113732c1e349194be2adde67. The measured images came from
+  our internal working state, which differs from this one only by a hook for fault tests that is compiled out in
+  these builds; its line numbers still change the images, since ESP-IDF stores the SHA-256 of the whole ELF file
+  (debug information included) in them. A rebuild of the same state in a second folder gave the same bytes.
+
+All results with `-O2` on one core:
+
+| Operation | Bytes | µs, software SHA-256 | µs, SHA peripheral | SHA-256 compressions |
+|---|---|---|---|---|
+| keygen authors-uxmss-5 | – | 2 099 470 | 476 377 | 295 483 |
+| keygen p4-u31 | – | 2 195 625 | 498 204 | 309 055 |
+| keygen p4-b10 | – | 5 875 440 | 1 331 480 | 826 879 |
+| sign authors-1-uxmss6-leaf0 | 548 | 24 518 | 5 647 | 3 443 |
+| verify authors-1-uxmss6-leaf0 | | 1 843 | 458 | 256 |
+| build node cache authors-1-uxmss6-leaf0 | 192 | 25 957 | 5 882 | 3 654 |
+| sign authors-1-uxmss6-leaf0 with node cache | 548 | 2 282 | 612 | 312 |
+| sign authors-3-bxmss5-leaf22 | 612 | 116 998 | 26 574 | 16 468 |
+| verify authors-3-bxmss5-leaf22 | | 1 862 | 470 | 260 |
+| build node cache authors-3-bxmss5-leaf22 | 992 | 118 606 | 26 872 | 16 704 |
+| sign authors-3-bxmss5-leaf22 with node cache | 612 | 2 103 | 549 | 291 |
+| sign authors-4-stateless | 5777 | 12 143 688 | 2 789 783 | 1 710 507 |
+| verify authors-4-stateless | | 12 041 | 3 075 | 1 683 |
+| build top tree cache authors-4-stateless | 16352 | 2 076 853 | 471 373 | 292 352 |
+| sign authors-4-stateless with top tree cache | 5777 | 10 072 618 | 2 318 502 | 1 418 157 |
+| sign authors-6-uxmss255-leaf254 | 4619 | 945 974 | 214 119 | 133 202 |
+| verify authors-6-uxmss255-leaf254 | | 3 742 | 1 206 | 510 |
+| build node cache authors-6-uxmss255-leaf254 | 8160 | 949 016 | 214 909 | 133 632 |
+| sign authors-6-uxmss255-leaf254 with node cache | 4619 | 2 593 | 739 | 347 |
+| sign measure-u31-leaf0 | 548 | 116 938 | 26 564 | 16 466 |
+| verify measure-u31-leaf0 | | 1 843 | 459 | 257 |
+| build node cache measure-u31-leaf0 | 992 | 118 655 | 26 867 | 16 704 |
+| sign measure-u31-leaf0 with node cache | 548 | 2 053 | 523 | 285 |
+| sign measure-u31-leaf31 | 1031 | 117 365 | 26 660 | 16 493 |
+| verify measure-u31-leaf31 | | 2 072 | 558 | 287 |
+| build node cache measure-u31-leaf31 | 992 | 118 643 | 26 868 | 16 704 |
+| sign measure-u31-leaf31 with node cache | 1031 | 2 537 | 721 | 342 |
+| sign measure-u31-stateless | 5777 | 12 146 500 | 2 789 929 | 1 710 508 |
+| verify measure-u31-stateless | | 10 134 | 2 676 | 1 413 |
+| build top tree cache measure-u31-stateless | 16352 | 2 077 048 | 471 307 | 292 352 |
+| sign measure-u31-stateless with top tree cache | 5777 | 10 070 612 | 2 318 539 | 1 418 158 |
+| sign measure-b10-leaf0 | 693 | 3 795 946 | 859 932 | 534 316 |
+| verify measure-b10-leaf0 | | 1 912 | 491 | 266 |
+| build node cache measure-b10-leaf0 | 32736 | 3 795 654 | 859 660 | 534 528 |
+| sign measure-b10-leaf0 with node cache | 693 | 2 349 | 643 | 320 |
+
+Spread over 5 runs with random messages, µs as min / median / max:
+
+| Operation | software SHA-256 | SHA peripheral | SHA-256 compressions, median |
+|---|---|---|---|
+| sign authors-1-uxmss6-leaf0 | 24 326 / 24 862 / 24 989 | 5 621 / 5 766 / 5 922 | 3 484 |
+| cached authors-1-uxmss6-leaf0 | 2 093 / 2 620 / 2 753 | 583 / 729 / 884 | 353 |
+| verify authors-1-uxmss6-leaf0 | 1 835 / 1 835 / 1 847 | 450 / 453 / 455 | 256 |
+| sign authors-3-bxmss5-leaf22 | 116 921 / 117 025 / 117 865 | 26 560 / 26 598 / 26 904 | 16 473 |
+| cached authors-3-bxmss5-leaf22 | 2 077 / 2 143 / 2 988 | 532 / 569 / 877 | 296 |
+| verify authors-3-bxmss5-leaf22 | 1 866 / 1 866 / 1 866 | 459 / 465 / 470 | 260 |
+| sign authors-4-stateless | 12 143 566 / 12 144 901 / 12 146 277 | 2 789 751 / 2 789 837 / 2 789 876 | 1 710 508 |
+| topcached authors-4-stateless | 10 067 033 / 10 068 556 / 10 070 552 | 2 318 305 / 2 318 441 / 2 318 727 | 1 418 158 |
+| verify authors-4-stateless | 10 766 / 11 086 / 11 511 | 2 883 / 2 926 / 3 068 | 1 548 |
+| sign authors-6-uxmss255-leaf254 | 945 896 / 946 177 / 947 165 | 214 052 / 214 128 / 214 285 | 133 175 |
+| cached authors-6-uxmss255-leaf254 | 2 175 / 2 360 / 2 907 | 668 / 749 / 905 | 320 |
+| verify authors-6-uxmss255-leaf254 | 3 738 / 3 740 / 3 747 | 1 206 / 1 209 / 1 211 | 510 |
+| sign measure-u31-leaf0 | 116 993 / 118 034 / 118 188 | 26 615 / 26 954 / 27 302 | 16 590 |
+| cached measure-u31-leaf0 | 2 050 / 3 094 / 3 290 | 579 / 919 / 1 271 | 409 |
+| verify measure-u31-leaf0 | 1 842 / 1 843 / 1 844 | 454 / 457 / 463 | 257 |
+| sign measure-u31-leaf31 | 116 776 / 117 804 / 117 875 | 26 597 / 26 721 / 27 173 | 16 556 |
+| cached measure-u31-leaf31 | 2 045 / 3 067 / 3 165 | 657 / 781 / 1 235 | 405 |
+| verify measure-u31-leaf31 | 2 070 / 2 071 / 2 073 | 547 / 548 / 557 | 287 |
+| sign measure-u31-stateless | 12 144 545 / 12 146 106 / 12 146 642 | 2 789 537 / 2 789 720 / 2 789 942 | 1 710 508 |
+| topcached measure-u31-stateless | 10 068 864 / 10 069 170 / 10 073 242 | 2 318 349 / 2 318 488 / 2 318 532 | 1 418 158 |
+| verify measure-u31-stateless | 10 450 / 11 089 / 11 513 | 2 900 / 3 048 / 3 114 | 1 548 |
+| sign measure-b10-leaf0 | 3 794 865 / 3 796 503 / 3 796 746 | 859 888 / 859 968 / 860 215 | 534 379 |
+| cached measure-b10-leaf0 | 2 094 / 2 881 / 3 130 | 582 / 622 / 870 | 383 |
+| verify measure-b10-leaf0 | 1 911 / 1 913 / 1 916 | 484 / 487 / 492 | 266 |
+
+Clock 400 MHz, compiler -O2, hash path one-block. Heap of one stateless signature: 0 bytes internal, 28 bytes PSRAM. Stack used: 13304 of 16384 bytes.
+Run complete, the device reports 0 errors.
+
+Limits: one chip, one clock, one board, no display or other load; no side-channel, power or temperature evaluation;
+with two cores the compression counts may be a few too low (the counter is not atomic).
+
+### On a board (Waveshare ESP32-P4-Pico), 2026-12-10
 
 Measured on 2026-12-10 on a Waveshare ESP32-P4-Pico, chip revision v3.2, 400 MHz, ESP-IDF 6.1.1 (GCC 15.2.0,
 `esp-15.2.0_20251204`), project `-O2` (the hash code is always built with `-O3` and runs from internal RAM), FreeRTOS
@@ -353,8 +485,10 @@ computes the same signature (`shrincs_sign_caches`, same message and `opt_rand`)
 - In every run all results of seq, A and B were byte-identical; the device reported 0 errors.
 - **A** is 21 % faster than the same hooks on one core, but only 7 % faster than `shrincs_sign_checked` with the
   library's single-core hook (7.64 s instead of 8.20 s stateless): the lock and the shared shadow cost about as much
-  as the second core gains. The peripheral sets a floor: with both computations taking turns on it, the time can
-  not drop below about 5.7 s (measured cost of the peripheral and its registers per hash, twice 1 707 518 hashes).
+  as the second core gains. With the hash path of that day the peripheral set a floor: with both computations taking
+  turns on it, the time could not drop below about 5.7 s (cost of the peripheral and its registers per hash, one
+  hash after the other, twice 1 707 518 hashes). The chains and batches of 2026-12-13 write the next block while the
+  peripheral hashes and lower that cost.
 - **B** takes as long as the software computation alone (16.1 s): core 0 is done after about 4.1 s and waits.
 - Not measured: faults. Running both computations at the same time on one chip weakens the check against a glitch
   that hits both cores at once, since both are at about the same step of the same signature; one after the other

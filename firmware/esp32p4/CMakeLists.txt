@@ -13,6 +13,11 @@
 #          -DSHRINCS_FW_GENERIC=1 build                                  measure, -O2, comparison build: every hash
 #                                                                         through the general streaming code and the
 #                                                                         SHA core API, as before 2026-12-09
+#   idf.py -B build-dual -DSDKCONFIG=build-dual/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.o2"
+#          -DSHRINCS_FW_DUAL=1 build                                     measure, -O2, the hw runs on both cores: the
+#                                                                         peripheral on core 0, software on core 1
+#   idf.py -B build-mid -DSDKCONFIG=build-mid/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.o2"
+#          -DSHRINCS_FW_MODE=midcache build                              middle cache (8.4 MB PSRAM), both cores, -O2
 #   -DSHRINCS_FW_REPEAT=n: runs per case in the measurement's spread section (default 5)
 # Copyright (c) 2026 21 Fruits. MIT License.
 cmake_minimum_required(VERSION 3.22)
@@ -24,6 +29,9 @@ if(SHRINCS_FW_GENERIC)
     idf_build_set_property(COMPILE_DEFINITIONS "SHRINCS_FW_GENERIC=1" APPEND)
     idf_build_set_property(COMPILE_DEFINITIONS "SHRINCS_GENERIC_THASH=1" APPEND)
 endif()
+if(SHRINCS_FW_DUAL)
+    idf_build_set_property(COMPILE_DEFINITIONS "SHRINCS_FW_DUAL=1" APPEND)
+endif()
 if(SHRINCS_FW_REPEAT)
     idf_build_set_property(COMPILE_DEFINITIONS "FW_REPEAT=${SHRINCS_FW_REPEAT}" APPEND)
 endif()
@@ -31,6 +39,9 @@ if(SHRINCS_FW_MODE STREQUAL "measure")
     idf_build_set_property(COMPILE_DEFINITIONS "SHRINCS_FW_MEASURE=1" APPEND)
 elseif(SHRINCS_FW_MODE STREQUAL "progress")
     idf_build_set_property(COMPILE_DEFINITIONS "SHRINCS_FW_PROGRESS=1" APPEND)
+elseif(SHRINCS_FW_MODE STREQUAL "midcache")
+    idf_build_set_property(COMPILE_DEFINITIONS "SHRINCS_FW_MIDCACHE=1" APPEND)
+    idf_build_set_property(COMPILE_DEFINITIONS "SHRINCS_FW_DUAL=1" APPEND)
 elseif(SHRINCS_FW_MODE STREQUAL "checked")
     idf_build_set_property(COMPILE_DEFINITIONS "SHRINCS_FW_CHECKED=1" APPEND)
 elseif(SHRINCS_FW_MODE STREQUAL "tearing")
@@ -42,6 +53,6 @@ elseif(SHRINCS_FW_MODE STREQUAL "tearing_no_hwm")
     idf_build_set_property(COMPILE_DEFINITIONS "SHRINCS_FW_TEARING=1" APPEND)
     idf_build_set_property(COMPILE_DEFINITIONS "SHRINCS_FW_NO_HWM=1" APPEND)
 else()
-    message(FATAL_ERROR "SHRINCS_FW_MODE must be measure, checked, progress, tearing, tearing_wrong_order or tearing_no_hwm")
+    message(FATAL_ERROR "SHRINCS_FW_MODE must be measure, checked, progress, midcache, tearing, tearing_wrong_order or tearing_no_hwm")
 endif()
 project(shrincs_fw)

@@ -50,7 +50,7 @@ static uint8_t a[MAXLINE / 2], b[MAXLINE / 2], c[MAXLINE / 2], d[MAXLINE / 2], s
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    while (fgets(line, sizeof line, stdin)) {
+    while (fflush(stdout) == 0 && fgets(line, sizeof line, stdin)) {   /* _IOLBF is full buffering on Windows */
         char *tok[5] = {0};
         int nt = 0;
         for (char *t = strtok(line, " \t\r\n"); t && nt < 5; t = strtok(NULL, " \t\r\n")) tok[nt++] = t;

@@ -44,6 +44,8 @@
 #define N_SIGS (sizeof(FW_SIGS) / sizeof(FW_SIGS[0]))
 #if SHRINCS_FW_GENERIC
 #define HASH_PATH "generic"           /* comparison build: streaming hash code, SHA core API */
+#elif SHRINCS_FW_DUAL
+#define HASH_PATH "one-block-dual"    /* hw runs: core 0 on the peripheral plus core 1 in software */
 #else
 #define HASH_PATH "one-block"         /* short hashes as one compression, direct register access */
 #endif
@@ -292,9 +294,15 @@ void measure_task(void *arg)
     repeats("sw");
     heap_stateless();
     sha_hw_start();
+#if SHRINCS_FW_DUAL
+    sha_hw_dual(1);
+#endif
     keygens("hw");
     signatures("hw");
     repeats("hw");
+#if SHRINCS_FW_DUAL
+    sha_hw_dual(0);
+#endif
     sha_hw_stop();
 
     printf("SHRINCS stack used %u of %u\n", (unsigned)(STACK_BYTES - uxTaskGetStackHighWaterMark(NULL)),

@@ -180,11 +180,12 @@ def test_extra(cli):
         for flip in (0, 15, 16, 8175, 8176, 16335, 16351):
             check(cli.run("topcheck", keys[lbl]["seckey"], str(flip)) == "1 0",
                   "top tree cache check %s flip %d" % (lbl, flip))
-    # A top tree cache with every node wrong: rejected by the check; the signature made with it is invalid, and it
-    # differs from the correct one only in the top layer's authentication path (the one-time keys signed the same).
+    # A top tree cache with every node wrong: rejected by the check, and signing with it unchecked is refused too
+    # (since 2026-12-13 the signature's root is compared with the public key: SHRINCS_ERR_CACHE, output wiped).
     check(cli.run("topbad", keys["extra-u3"]["seckey"], "0") == "1 1 1", "unchanged top tree cache")
     for x in (1, 128, 255):
-        check(cli.run("topbad", keys["extra-u3"]["seckey"], str(x)) == "0 0 1", "wrong top tree cache, xor %d" % x)
+        check(cli.run("topbad", keys["extra-u3"]["seckey"], str(x)) == "ERR -4", "wrong top tree cache, xor %d" % x)
+        check(cli.run("sigzero", "2000") == "1", "output not wiped after a wrong top tree cache, xor %d" % x)
     # The top tree cache does not change a stateful signature.
     first = next(s for s in data["signatures"] if not s["signature"].startswith("ff"))
     check(cli.run("signt", keys[first["key"]]["seckey"], first["message"], first["ctx"], first["opt_rand"] or "",
@@ -353,6 +354,59 @@ def test_checked_grind(cli, keys):
           % (len(sigs), total, caught, dangerous, invalid, harmless))
 
 
+def test_parallel(cli, keys):
+    """With a parallel runner (shrincs_set_parallel; the CLI's test runner reverses the order of the jobs and runs every
+    second one as if on another core) keygen, the top tree cache and stateless signatures stay byte-identical, and the
+    progress callback still stops a stateless signature."""
+    with open(os.path.join(VEC, "extra.json"), encoding="utf-8") as f:
+        data = json.load(f)
+    kb = keys["extra-b3"]
+    cli.run("parallel", "1")
+    check(cli.run("keygen", kb["seed"], kb["structure"]).split() == [kb["seckey"], kb["pubkey"]], "keygen, parallel")
+    check(cli.run("topbuild", kb["seckey"]) == "0 0", "top tree cache build, parallel")
+    n = 0
+    for s in data["signatures"]:
+        if not s["signature"].startswith("ff"):
+            continue
+        k = keys[s["key"]]
+        a = [k["seckey"], s["message"], s["ctx"], s["opt_rand"] or "", "-"]
+        check(cli.run("sign", *a) == s["signature"], "stateless signature, parallel (%s)" % s["key"])
+        check(cli.run("signt", *a) == s["signature"], "stateless signature with top cache, parallel (%s)" % s["key"])
+        n += 1
+        if n == 3:
+            break
+    check(n == 3, "three stateless vectors")
+    cli.run("progress", "5")
+    check(cli.run("sign", *a) == "ERR -6", "stateless signing not stopped, parallel")
+    check(int(cli.run("progcalls")) == 5, "called back after the stop, parallel")
+    cli.run("progress", "-")
+    cli.run("parallel", "0")
+
+
+def test_mid_cache(cli, keys):
+    """Middle cache (experiment): with all trees of the second-highest layer cached, stateless signatures stay
+    byte-identical; one flipped byte in the cache (a leaf or an inner node, in every tree) makes the check fail and
+    signing return SHRINCS_ERR_CACHE (-4) with the output wiped; flipped back, signing works again."""
+    with open(os.path.join(VEC, "extra.json"), encoding="utf-8") as f:
+        data = json.load(f)
+    sls = [s for s in data["signatures"] if s["signature"].startswith("ff")]
+    key = sls[0]["key"]
+    k = keys[key]
+    check(cli.run("midbuild", k["seckey"]) == "0 1", "middle cache build and check")
+    vecs = [s for s in sls if s["key"] == key]
+    for s in vecs:
+        a = [k["seckey"], s["message"], s["ctx"], s["opt_rand"] or "", "-"]
+        check(cli.run("signm", *a) == s["signature"], "stateless signature with middle cache")
+    a = [k["seckey"], vecs[0]["message"], vecs[0]["ctx"], vecs[0]["opt_rand"] or "", "-"]
+    for off, what in ((16 * 1000, "leaf"), (0, "inner node")):   # slots 510.. are leaves, 0 is a node of height 8
+        check(cli.run("midflip", str(off)) == "0", "middle cache check misses a flipped %s" % what)
+        check(cli.run("signm", *a) == "ERR -4", "signing with a flipped %s not refused" % what)
+        check(cli.run("sigzero", str(len(vecs[0]["signature"]) // 2)) == "1", "output not wiped (%s)" % what)
+        check(cli.run("midflip", str(off)) == "1", "middle cache not right again after flipping back")
+        check(cli.run("signm", *a) == vecs[0]["signature"], "signing after flipping back (%s)" % what)
+    print("middle cache: %d stateless vectors of key %s" % (len(vecs), key))
+
+
 def test_progress(cli, keys):
     """The progress callback must not change any output, must be called during long computations, and must stop them
     with SHRINCS_ERR_ABORT (-6) and a wiped output when it asks to; the next call runs normally again."""
@@ -415,6 +469,8 @@ def main():
     test_checked(cli, keys)
     test_checked_grind(cli, keys)
     test_progress(cli, keys)
+    test_parallel(cli, keys)
+    test_mid_cache(cli, keys)
     print("RESULT: %d passed, %d failed" % (passed, failed))
     sys.exit(1 if failed else 0)
 

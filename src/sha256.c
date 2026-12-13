@@ -23,27 +23,48 @@ static const uint32_t K[64] = {
 /* Best-effort wiping: memset called through a volatile pointer, so that the compiler cannot drop the call. */
 static void *(*const volatile wipe_fn)(void *, int, size_t) = memset;
 
+/* Fully unrolled (2026-12-13): the message schedule lives in a ring of 16 words, the state variables rotate by
+ * renaming instead of moving, and Ch and Maj use the forms with fewer operations. About a third fewer cycles on the
+ * ESP32-P4's second core than the loop it replaces (docs of the internal repo); same results. */
+#define S0(x) (ROR(x, 2) ^ ROR(x, 13) ^ ROR(x, 22))
+#define S1(x) (ROR(x, 6) ^ ROR(x, 11) ^ ROR(x, 25))
+#define s0(x) (ROR(x, 7) ^ ROR(x, 18) ^ ((x) >> 3))
+#define s1(x) (ROR(x, 17) ^ ROR(x, 19) ^ ((x) >> 10))
+#define CH(x, y, z) ((z) ^ ((x) & ((y) ^ (z))))
+#define MAJ(x, y, z) (((x) & (y)) | ((z) & ((x) | (y))))
+#define W16(i) (w[(i) & 15] += s1(w[((i) - 2) & 15]) + w[((i) - 7) & 15] + s0(w[((i) - 15) & 15]))
+#define RND(a, b, c, d, e, f, g, h, i, wi) do {                       \
+        uint32_t t1_ = (h) + S1(e) + CH(e, f, g) + K[i] + (wi);        \
+        (d) += t1_;                                                    \
+        (h) = t1_ + S0(a) + MAJ(a, b, c);                              \
+    } while (0)
+#define R8(i, W) do {                                                  \
+        RND(a, b, c, d, e, f, g, hh, (i) + 0, W((i) + 0));             \
+        RND(hh, a, b, c, d, e, f, g, (i) + 1, W((i) + 1));             \
+        RND(g, hh, a, b, c, d, e, f, (i) + 2, W((i) + 2));             \
+        RND(f, g, hh, a, b, c, d, e, (i) + 3, W((i) + 3));             \
+        RND(e, f, g, hh, a, b, c, d, (i) + 4, W((i) + 4));             \
+        RND(d, e, f, g, hh, a, b, c, (i) + 5, W((i) + 5));             \
+        RND(c, d, e, f, g, hh, a, b, (i) + 6, W((i) + 6));             \
+        RND(b, c, d, e, f, g, hh, a, (i) + 7, W((i) + 7));             \
+    } while (0)
+#define W0(i) (w[i])
+
 void shr_sha256_compress_sw(uint32_t h[8], const uint8_t blk[64])
 {
-    uint32_t w[64];
+    uint32_t w[16];
     for (int i = 0; i < 16; i++)
         w[i] = ((uint32_t)blk[4 * i] << 24) | ((uint32_t)blk[4 * i + 1] << 16) |
                ((uint32_t)blk[4 * i + 2] << 8) | (uint32_t)blk[4 * i + 3];
-    for (int i = 16; i < 64; i++) {
-        uint32_t s0 = ROR(w[i - 15], 7) ^ ROR(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        uint32_t s1 = ROR(w[i - 2], 17) ^ ROR(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
     uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
-    for (int i = 0; i < 64; i++) {
-        uint32_t S1 = ROR(e, 6) ^ ROR(e, 11) ^ ROR(e, 25);
-        uint32_t ch = (e & f) ^ (~e & g);
-        uint32_t t1 = hh + S1 + ch + K[i] + w[i];
-        uint32_t S0 = ROR(a, 2) ^ ROR(a, 13) ^ ROR(a, 22);
-        uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t t2 = S0 + mj;
-        hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    }
+    R8(0, W0);
+    R8(8, W0);
+    R8(16, W16);
+    R8(24, W16);
+    R8(32, W16);
+    R8(40, W16);
+    R8(48, W16);
+    R8(56, W16);
     h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
     wipe_fn(w, 0, sizeof w);             /* the message schedule holds the block, which may be secret */
 }
@@ -85,6 +106,50 @@ void shr_sha256_mid16(uint8_t out[16], const uint32_t mid[8], const uint8_t blk[
         }
         wipe_fn(h, 0, sizeof h);
     }
+}
+
+static shr_sha256_chains_fn chains_fn = NULL;
+
+void shr_sha256_set_chains(shr_sha256_chains_fn f)
+{
+    chains_fn = f;
+}
+
+void shr_sha256_chains(const uint32_t mid[8], uint8_t *blk, size_t count, const uint8_t *start, const uint8_t *stop)
+{
+    if (chains_fn) {
+        for (size_t c = 0; c < count; c++)
+            if (stop[c] > start[c]) shr_sha256_compressions += (uint64_t)(stop[c] - start[c]);
+        chains_fn(mid, blk, count, start, stop);
+        return;
+    }
+    for (size_t c = 0; c < count; c++) {
+        uint8_t *b = blk + 64 * c;
+        for (unsigned j = start[c]; j < stop[c]; j++) {
+            uint8_t out[16];
+            b[18] = 0; b[19] = 0; b[20] = 0; b[21] = (uint8_t)j;
+            shr_sha256_mid16(out, mid, b);
+            memcpy(b + 22, out, 16);
+            wipe_fn(out, 0, sizeof out);
+        }
+    }
+}
+
+static shr_sha256_many_fn many_fn = NULL;
+
+void shr_sha256_set_many(shr_sha256_many_fn f)
+{
+    many_fn = f;
+}
+
+void shr_sha256_many(uint8_t *out, const uint32_t mid[8], const uint8_t *blk, size_t count)
+{
+    if (many_fn) {
+        shr_sha256_compressions += count;
+        many_fn(out, mid, blk, count);
+        return;
+    }
+    for (size_t i = 0; i < count; i++) shr_sha256_mid16(out + 16 * i, mid, blk + 64 * i);
 }
 
 void shr_sha256_init(shr_sha256_ctx *c)

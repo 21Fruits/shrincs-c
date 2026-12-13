@@ -45,6 +45,26 @@ typedef void (*shr_sha256_mid16_fn)(uint8_t out[16], const uint32_t mid[8], cons
 void shr_sha256_set_mid16(shr_sha256_mid16_fn f);
 void shr_sha256_mid16(uint8_t out[16], const uint32_t mid[8], const uint8_t blk[64]);
 
+/* Hash chains from one midstate, the hot loop of WOTS: count independent chains, chain c in the 64-byte block
+ * blk + 64 * c (aligned for 32-bit access, padding and length in place as for shr_sha256_mid16), whose bytes 22..37
+ * hold the chain value. For j = start[c] .. stop[c] - 1 (stop[c] <= 255): bytes 18..21 := j big-endian, then
+ * bytes 22..37 := shr_sha256_mid16(mid, block). Afterwards bytes 22..37 hold the end value; bytes 18..21 are
+ * unspecified. All other bytes of a block stay as they were. Counts as one compression per step. The default runs
+ * the chains one after the other through shr_sha256_mid16; a platform may install its own version (e.g. two chains
+ * interleaved on a SHA peripheral), NULL restores the default. The blocks may be secret: the caller wipes them. */
+typedef void (*shr_sha256_chains_fn)(const uint32_t mid[8], uint8_t *blk, size_t count, const uint8_t *start,
+                                     const uint8_t *stop);
+void shr_sha256_set_chains(shr_sha256_chains_fn f);
+void shr_sha256_chains(const uint32_t mid[8], uint8_t *blk, size_t count, const uint8_t *start, const uint8_t *stop);
+
+/* Independent short hashes from one midstate: out + 16 * i receives shr_sha256_mid16(mid, blk + 64 * i) for
+ * i < count (blocks aligned for 32-bit access, padding and length in place). Counts as one compression each. The
+ * default hashes them one after the other; a platform may install its own version (e.g. pipelined on a SHA
+ * peripheral), NULL restores the default. The blocks may be secret: the caller wipes them. */
+typedef void (*shr_sha256_many_fn)(uint8_t *out, const uint32_t mid[8], const uint8_t *blk, size_t count);
+void shr_sha256_set_many(shr_sha256_many_fn f);
+void shr_sha256_many(uint8_t *out, const uint32_t mid[8], const uint8_t *blk, size_t count);
+
 #ifdef __cplusplus
 }
 #endif

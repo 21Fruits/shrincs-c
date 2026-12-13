@@ -33,8 +33,16 @@
  *   progress <-|0|n>                                -> progress callback off (-), counting only (0), or asking to
  *                                                      stop at its n-th call; "1"
  *   progcalls                                       -> callback calls since the last progress command
+ *   parallel <0|1>                                  -> 1: install a test runner for shrincs_set_parallel that runs
+ *                                                      the jobs in reverse order and every second one as if on
+ *                                                      another core (no progress calls); 0: none; "1"
  *   sigzero <n>                                     -> 1 if the first n bytes of the signature buffer are zero
  *   topbuild <seckey>                               -> shrincs_top_cache_build: "<result> <1 if cache all zero>"
+ *   midbuild <seckey>                               -> top tree cache and the whole middle cache for the key, then
+ *                                                      shrincs_mid_cache_check over all trees: "<result> <1|0>"
+ *   signm <seckey> <msg> <ctx> <opt_rand|-> <ctr|-> -> as signt, with the middle cache of midbuild installed
+ *   midflip <offset>                                -> flips one byte at offset in every tree of the middle cache
+ *                                                      and returns shrincs_mid_cache_check over all trees: "1|0"
  *   nodebuild <seckey>                              -> shrincs_cache_build: "<result> <1 if cache all zero>"
  * Errors print "ERR <code>".
  * Copyright (c) 2026 21 Fruits. MIT License.
@@ -90,6 +98,12 @@ static void mid16_defective(uint8_t out[16], const uint32_t mid[8], const uint8_
 
 static unsigned long prog_calls, prog_stop;
 
+/* Test runner for shrincs_set_parallel: reverse order, odd jobs as if on another core. */
+static void reverse_runner(shrincs_job_fn job, void *ctx, uint32_t count)
+{
+    for (uint32_t i = count; i-- > 0;) job(ctx, i, (i & 1) == 0);
+}
+
 static int progress_cb(void *user)
 {
     (void)user;
@@ -106,6 +120,7 @@ static int all_zero(const uint8_t *p, size_t n)
 static char line[MAXLINE];
 static uint8_t a[MAXLINE / 2], b[MAXLINE / 2], c[MAXLINE / 2], d[MAXLINE / 2], sig[SHRINCS_SIG_BYTES_MAX];
 static uint8_t top[SHRINCS_TOP_CACHE_BYTES];
+static uint8_t *mid, mid_key[SHRINCS_SECKEY_BYTES];     /* middle cache (malloc, about 8.4 MB) and its key */
 
 int main(void)
 {
@@ -187,11 +202,45 @@ int main(void)
             prog_stop = strcmp(tok[1], "-") ? strtoul(tok[1], NULL, 10) : 0;
             shrincs_set_progress(strcmp(tok[1], "-") ? progress_cb : NULL, NULL);
             puts("1");
+        } else if (!strcmp(tok[0], "parallel") && nt == 2) {
+            shrincs_set_parallel(strcmp(tok[1], "0") ? reverse_runner : NULL);
+            puts("1");
         } else if (!strcmp(tok[0], "progcalls") && nt == 1) {
             printf("%lu\n", prog_calls);
         } else if (!strcmp(tok[0], "sigzero") && nt == 2) {
             unsigned long n = strtoul(tok[1], NULL, 10);
             printf("%d\n", n <= sizeof sig && all_zero(sig, n));
+        } else if (!strcmp(tok[0], "midbuild") && nt == 2) {
+            uint8_t pk[SHRINCS_PUBKEY_BYTES];
+            if (unhex(a, sizeof a, tok[1]) != SHRINCS_SECKEY_BYTES) { puts("ERR arg"); continue; }
+            if (!mid && !(mid = malloc(SHRINCS_MID_CACHE_BYTES))) { puts("ERR nomem"); continue; }
+            memcpy(mid_key, a, sizeof mid_key);
+            shrincs_pubkey_from_seckey(pk, a);
+            int r = shrincs_top_cache_build(top, a);
+            if (!r && !shrincs_top_cache_check(top, pk)) r = -8;
+            if (!r) r = shrincs_mid_cache_build(mid, a, 0, SHRINCS_MID_TREES);
+            printf("%d %d\n", r, r ? 0 : shrincs_mid_cache_check(mid, a, top, 0, SHRINCS_MID_TREES));
+        } else if (!strcmp(tok[0], "midflip") && nt == 2) {
+            unsigned long off = strtoul(tok[1], NULL, 10) % SHRINCS_MID_TREE_BYTES;
+            if (!mid) { puts("ERR nomid"); continue; }
+            for (size_t t = 0; t < SHRINCS_MID_TREES; t++) mid[t * SHRINCS_MID_TREE_BYTES + off] ^= 0x01;
+            printf("%d\n", shrincs_mid_cache_check(mid, mid_key, top, 0, SHRINCS_MID_TREES));
+        } else if (!strcmp(tok[0], "signm") && nt == 6) {
+            long nm, nc, nr;
+            size_t sl = 0;
+            uint64_t ctr = 0;
+            int have_ctr = strcmp(tok[5], "-") != 0;
+            if (have_ctr) ctr = strtoull(tok[5], NULL, 10);
+            if (unhex(a, sizeof a, tok[1]) != SHRINCS_SECKEY_BYTES || (nm = unhex(b, sizeof b, tok[2])) < 0 ||
+                (nc = unhex(c, sizeof c, tok[3])) < 0 || (nr = unhex(d, sizeof d, tok[4])) < 0 ||
+                (nr != 0 && nr != 16)) { puts("ERR arg"); continue; }
+            if (!mid || memcmp(a, mid_key, sizeof mid_key)) { puts("ERR nomid"); continue; }
+            shrincs_set_mid_cache(mid);
+            int r = shrincs_sign_caches(sig, &sl, b, (size_t)nm, c, (size_t)nc, a, have_ctr ? &ctr : NULL,
+                                        nr ? d : NULL, NULL, 0, top);
+            shrincs_set_mid_cache(NULL);
+            if (r) { printf("ERR %d\n", r); continue; }
+            puthex(sig, sl); putchar('\n');
         } else if (!strcmp(tok[0], "topbuild") && nt == 2) {
             if (unhex(a, sizeof a, tok[1]) != SHRINCS_SECKEY_BYTES) { puts("ERR arg"); continue; }
             memset(top, 0xa5, sizeof top);

@@ -40,11 +40,13 @@ Please read this before using anything here.
   2026-12-09 it finds none with gcc 13 and clang 18 on x86-64 at `-O0`, `-Og` and `-O2`; before that, chain values
   of the leaf stayed behind. The test sees the stack only (not registers), only these compilers, and not the
   secret values of the stateless part other than the two seeds.
-- **Not thread-safe.** The SHA-256 code keeps a global compression counter and a global pointer to the compression
-  function. Use the library from one thread at a time.
+- **Not thread-safe.** The SHA-256 code keeps a global compression counter and global pointers to its hooks. Use the
+  library from one thread at a time. An optional parallel runner (`shrincs_set_parallel`) lets the library hand
+  independent leaves to other cores; the hooks must then be safe there, and the counter may miss a few counts.
 - **Stack use depends on the compiler.** The library allocates nothing on the heap. On x86-64 the residue test
   measured at most about 4 KB with gcc 13 and about 10 KB with clang 18 at `-Og` and `-O2` (clang inlines the tree
-  recursion). For the ESP32-P4 see the firmware results.
+  recursion). These figures predate the batched hash hooks of 2026-12-13, which keep up to 16 blocks of 64 bytes and
+  a 4 KB leaf buffer on the stack. For the ESP32-P4 see the firmware results.
 - **No state management.** The library signs with the state counter it is given. Keeping that counter correct is the
   caller's job, and the hardest part of using SHRINCS safely. See the section *State* and the authors'
   [`docs/state.md`](https://github.com/SHRINCS/shrincs-bip/blob/4a01ad55578d83931ffa4b29f6a8931691725a12/docs/state.md).
@@ -55,8 +57,8 @@ Please read this before using anything here.
 
 | Path | Content |
 |---|---|
-| `src/shrincs.c`, `src/shrincs.h` | SHRINCS: keygen, sign, verify, and two optional caches of public nodes (below) |
-| `src/sha256.c`, `src/sha256.h` | SHA-256 (FIPS 180-4); the compression function can be replaced by a hardware backend |
+| `src/shrincs.c`, `src/shrincs.h` | SHRINCS: keygen, sign, verify, three optional caches of public nodes and an optional parallel runner (below) |
+| `src/sha256.c`, `src/sha256.h` | SHA-256 (FIPS 180-4); compression, short hashes, WOTS chains and batches can be handed to a hardware backend |
 | `tools/shrincs_cli.c` | line-based driver used by the tests |
 | `test/` | tests, vector generator, fuzzing corpus and differential scripts |
 | `test/vectors/` | the authors' vectors and extra vectors from their reference ([origin](test/vectors/README.md)) |
@@ -86,6 +88,16 @@ int shrincs_sign_caches(/* as shrincs_sign_cached */ ..., const uint8_t top_cach
 
 /* fault countermeasure: signs twice, returns the signature only if both agree (see below) */
 int shrincs_sign_checked(/* as shrincs_sign_caches */ ...);   /* SHRINCS_ERR_FAULT (-5) if they differ */
+
+/* experiment: middle cache, all 512 trees of the second-highest layer, 8 372 224 bytes (see below) */
+int shrincs_mid_cache_build(uint8_t *cache, const uint8_t seckey[82], uint32_t first, uint32_t count);
+int shrincs_mid_cache_check(const uint8_t *cache, const uint8_t seckey[82], const uint8_t top_cache[16352],
+                            uint32_t first, uint32_t count);
+void shrincs_set_mid_cache(const uint8_t *cache);   /* used by stateless signing with a top tree cache */
+
+/* optional: progress callback and parallel runner for independent leaves (see below) */
+void shrincs_set_progress(shrincs_progress_fn f, void *user);
+void shrincs_set_parallel(shrincs_parallel_fn f);
 ```
 
 Sizes: public key 48 bytes, secret key 82 bytes, stateful signature 548 to 4619 bytes, stateless signature 5777 bytes.
@@ -142,7 +154,9 @@ Result on 2026-12-11, after moving to upstream commit `4a01ad5`, adding checked 
 the provisional negative vectors of the open pull request #144 (`eec73d1`, see [test/vectors](test/vectors/README.md)):
 **1055 of 1055 checks passed**, with `-O2`, with AddressSanitizer/UBSan and with the generic hash path;
 `make test-fault`: 1141 of 1141 (2382 of 2382 since the grinding fault test of 2026-12-12, below). Since the
-progress callback of 2026-12-12 (below): 1091 of 1091, `make test-fault` 2418 of 2418. With the WOTS+C constant-sum check removed, exactly the eight constant-sum vectors of
+progress callback of 2026-12-12 (below): 1091 of 1091, `make test-fault` 2418 of 2418. Since the chains, batches,
+parallel runner and middle cache of 2026-12-13 (below): 1117 of 1117 (also with the generic hash path),
+`make test-fault` 2444 of 2444, `make test-slhdsa` 38 of 38. With the WOTS+C constant-sum check removed, exactly the eight constant-sum vectors of
 #144 are accepted.
 (The count fell from 898 because the depth-0 vector was removed; depth 0 is now a rejection test.) The compiler ran with
 `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror`.
@@ -184,7 +198,8 @@ Counted in SHA-256 compressions, which do not depend on the machine:
 | Stateful sign, BXMSS depth 10, path recomputed | ≈ 534 000 |
 | Stateful sign with the node cache, any of these trees | ≈ 280 to 530 (depends on the grinding counter) |
 | Stateless sign | ≈ 1 707 500 |
-| Stateless sign with the top tree cache | ≈ 1 415 700 (17 % less); building the cache once: ≈ 292 400 |
+| Stateless sign with the top tree cache | ≈ 1 418 200 (17 % less); building the cache once: ≈ 292 400 |
+| Stateless sign with the top and the middle cache | ≈ 1 127 000 (computed: one tree of 292 352 fewer, about 1 350 more to check the cached tree) |
 | Verify, stateful / stateless | ≈ 255 to 510 / ≈ 1 400 to 1 750 |
 | Checked sign (`shrincs_sign_checked`) | twice the sign above, plus two SHA-256 of the signature (≤ 92 each) and two hash self-tests (7 each) |
 
@@ -197,6 +212,37 @@ SHA-256 code around it. A platform can replace this step (`shr_sha256_set_mid16`
 for direct access to the SHA peripheral. The number of compressions is the same either way; what changes is the
 work around each one: on x86-64 about 5 % less time per signature (gcc 13, `-O2`). Building with
 `-DSHRINCS_GENERIC_THASH` switches the path off for comparison; `make test-generic` runs all tests that way.
+
+## Faster on a device: chains, batches, two cores
+
+Since 2026-12-13 the library hands larger pieces of work to a platform, so that a SHA peripheral never waits for the
+code around it:
+
+- **Whole WOTS chains** (`shr_sha256_set_chains`): all chains of one one-time key at once, the PRF of each chain as
+  its first step. The ESP32-P4 firmware runs two chains in turn and writes the next block into the peripheral while
+  it still hashes the current one; we found on the chip that the peripheral takes the message block when a hash
+  starts.
+- **Batches of independent short hashes** (`shr_sha256_set_many`): FORS leaves (16 per batch) and the inner nodes of
+  the subtrees, pipelined the same way.
+- **A second core** (`shrincs_set_parallel`): the leaves of a subtree are independent jobs; the firmware's worker on
+  core 1 hashes in software while core 0 keeps the peripheral. Only jobs on the calling thread call the progress
+  callback.
+- **Software SHA-256** unrolled (message schedule in a ring of 16 words): 2 698 instead of 3 545 cycles per
+  compression on the ESP32-P4.
+
+Signatures stay byte-identical; without hooks or runner everything runs as before. Stateless signing on the
+ESP32-P4 (400 MHz, `-O2`, median of 5 runs; [details](firmware/esp32p4/README.md#results)):
+
+| Stateless signature | until 2026-12-12 | one core | two cores |
+|---|---|---|---|
+| without caches | 4.11 s | 2.79 s | 2.30 s |
+| with the top tree cache | 3.42 s | 2.32 s | 1.92 s |
+| with the top tree cache and the middle cache (experiment) | – | – | 1.54 s |
+
+One chain step costs about 620 cycles on the peripheral, of which it computes for about 160; the rest is about 20
+register accesses at about 30 cycles each. We see no further gain of more than about 1 % on this chip: what is left
+is the number of hashes the scheme needs and those register accesses. We also tried the P4's vector unit (PIE) for
+four hashes at once: its 32-bit additions saturate and it has no rotate, so it was not faster than plain C.
 
 ## Node cache
 
@@ -227,16 +273,37 @@ key; `shrincs_sign_caches` then reads the path. The signatures are byte-identica
 
 - **For:** 17 % fewer compressions per stateless signature (measured: 1 707 517 without, 1 415 745 with the
   cache, for the same message). The nodes are public, so the cache may live in untrusted storage. Only path nodes
-  come from the cache; the values that the one-time keys sign are always recomputed. A wrong cache therefore gives
-  an invalid signature, but it cannot make a one-time key sign two different values (`make test` signs with three
-  caches in which every node is wrong: rejected by the check, signature invalid, all bytes before the top path
-  unchanged).
+  come from the cache; the values that the one-time keys sign are always recomputed, so a wrong cache cannot make a
+  one-time key sign two different values. Since 2026-12-13 signing with a cache also compares the resulting root
+  with the public key and returns `SHRINCS_ERR_CACHE` (-4) with the output wiped instead of an invalid signature
+  (`make test` signs with three caches in which every node is wrong: rejected by the check and by signing).
 - **Against:** 16 KB to keep or fetch, and building it costs about as much as the saving of one signature, so it
   pays off from the second stateless signature on (key generation computes the same nodes; handing them out there
-  would make the cache free, which is not implemented). The gain is modest: the stateless path stays slow. Caching the
-  next layer as well would need 512 such trees (about 8 MB). The idea is the usual one from SPHINCS+
-  implementations, not new. The firmware's measurement program covers it, on the board as well (3.42 s instead of
-  4.11 s per stateless signature on the ESP32-P4, `-O2`, SHA peripheral); the store-then-sign program does not use it.
+  would make the cache free, which is not implemented). The idea is the usual one from SPHINCS+ implementations,
+  not new. The firmware's measurement program covers it, on the board as well (3.42 s instead of 4.11 s per
+  stateless signature on the ESP32-P4 until 2026-12-12; 1.92 s instead of 2.30 s with
+  today's hash path on two cores); the store-then-sign program does not use it.
+
+## Middle cache (an experiment)
+
+Caching the next layer as well needs all 512 trees of the second-highest layer, 8 372 224 bytes. Unlike the top
+tree cache, this one feeds a value that a one-time key signs: the root of the cached tree is signed by a key of the
+top layer. A wrong cache could therefore make that key sign a wrong value, and together with a correct signature of
+another message that is a reused one-time key. So signing checks the tree it uses before anything is signed with
+the top layer: its nodes against its leaves, and its root against the top layer's one-time public key in the
+(checked) top tree cache, by signing the root and recovering the key (about 1 350 compressions, 2 to 3 ms on the
+ESP32-P4). On failure it returns `SHRINCS_ERR_CACHE` with the output wiped. `shrincs_mid_cache_build` builds trees in
+any parts, `shrincs_mid_cache_check` checks them, `shrincs_set_mid_cache` installs the cache for stateless signing
+with a top tree cache.
+
+- **For:** one layer of five less per stateless signature (about 20 % less time); the nodes are public.
+- **Against:** 8.4 MB to keep, about 197 s to build on the ESP32-P4 with both cores
+  (1.1 s to check all trees), one cache per key. A device needs a place for it (flash or PSRAM) and
+  a check when loading it.
+- **Tests:** `make test` builds and checks the whole cache for one key, signs a vector with it byte-identically,
+  and flips one byte in a leaf and in an inner node of every tree: the check fails, signing is refused and wiped,
+  and after flipping back it works again. On the board (2026-12-13, [details](firmware/esp32p4/README.md#results)):
+  the same, 0 errors.
 
 ## Fault countermeasure (checked signing)
 
@@ -279,6 +346,8 @@ catches it. `make test` runs a sample of 60 positions per signature.
 - **Against:** twice the time. Measured on the ESP32-P4 (2026-12-10, `-O2`, SHA peripheral, median of 5 runs with
   random messages; [details](firmware/esp32p4/README.md#checked-signing-on-a-board)): stateless 8.20 s instead of
   4.10 s, with the top tree cache 6.84 s instead of 3.42 s, stateful with the node cache 1.5 ms instead of 0.7 ms.
+  These are measurements with the hash path before 2026-12-13; with today's faster plain signature the checked one
+  takes twice as long as well (not measured again).
   Every checked signature was byte-identical to the plain one and verified. A fault that repeats identically in both
   computations, such as a permanent defect of the hash hardware, would pass the comparison. Against that,
   `shrincs_hash_selftest` checks the installed hash, including a platform's hardware hook, against known answers
@@ -298,15 +367,16 @@ catches it. `make test` runs a sample of 60 positions per signature.
 
 ## Progress callback
 
-Stateless signing, key generation and building the caches run for seconds on a microcontroller (4.10 s for a
-stateless signature on the ESP32-P4). Without a way out of that loop, a device cannot feed its watchdog, update its
+Stateless signing, key generation and building the caches run for seconds on a microcontroller (2.79 s
+for a stateless signature on one core of the ESP32-P4). Without a way out of that loop, a device cannot feed its watchdog, update its
 display or cancel; our test firmware switches the task watchdog off for that reason. `shrincs_set_progress(f, user)`
 installs an optional callback: `f(user)` is called once per one-time public key and per 64 FORS leaves, i.e. every
 few hundred compressions. If it returns nonzero, the computation stops early, its output is wiped and the call
 returns `SHRINCS_ERR_ABORT` (-6); for a stateful signature the leaf counts as spent.
 
-- **Calls** (`make test`): a stateless signature 3 825, key generation with BXMSS 3 520, a stateful signature with
-  BXMSS 3 and no node cache 7. On the ESP32-P4 that is roughly one call per millisecond for a stateless signature.
+- **Calls** (`make test`): a stateless signature 3 840 (3 825 before 2026-12-13: the leaves are now computed in
+  batches, one more per tree), key generation with BXMSS 3 520, a stateful signature with BXMSS 3 and no node cache
+  7. With a parallel runner only jobs on the calling thread call it. On the ESP32-P4 that is roughly one call per millisecond for a stateless signature.
 - **Tests:** with a counting callback every output equals the vectors; stopping at the first, a middle and the last
   call returns -6 with a zeroed output and no further calls; one call later nothing stops; checked signing, key
   generation and both cache builds stop as well; the next call after a stop runs normally.
