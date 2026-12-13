@@ -255,14 +255,15 @@ rejected, the self-test (now also chains and batches against software) passed; e
   node of every tree, the check failed and signing returned `SHRINCS_ERR_CACHE` with the output wiped; flipped back,
   it signed correctly again.
 - Apps (`shrincs_fw.bin`, SHA-256) built from this repository's state: `build`
-  08119ab9c88d9b401171c2cb9bd901afc9c87fb7d05af0aeb352b90731b2b77b,
-  `build-o2` 77a42b91e8ba9cc4ee16e7cc968cce3b2e46991e37ee66c7aa4fdb8bfaa7118e,
-  `build-generic` 8c67d0a734cab7e2195ee228adca3ba819186ee237c159e743fc7e01ee14d59f,
-  `build-dual` 4f48a3b3db115a4f9de09e7eb485cd99066ef2d8fe0afc54bcf3d3d60304ed30,
-  `build-mid` 6adca9c4f20a1bfbbbd4ca1e222109f2224eb241113732c1e349194be2adde67. The measured images came from
-  our internal working state, which differs from this one only by a hook for fault tests that is compiled out in
-  these builds; its line numbers still change the images, since ESP-IDF stores the SHA-256 of the whole ELF file
-  (debug information included) in them. A rebuild of the same state in a second folder gave the same bytes.
+  4210d1d6d987a3cc259c08c0b8634f9ea07ae4de558750a8d815c77f662ee1bc,
+  `build-o2` 316b5fc23d6c4848f2d940a735695adcc61ddfbcc8eddaa7ab1e0b199ad3dcc1,
+  `build-generic` 692be8ba46fc1d24983b7b976030f6cfd7efc3ff32b5ab47bb1084b1f5b73391,
+  `build-dual` 3ca47813e75b7563b47a4c977607bc807172a41bb221bbc0cb5f3be5affb06a7,
+  `build-mid` 243e147bdfc758777661f8721e4de07ebf11c8befe49f4aad5859b0844c09ad1. The measured images came from
+  our internal working state, which differs from this one by a hook for fault tests (compiled out in these builds)
+  and by three local arrays that were zero-initialised after the measurement to silence a compiler warning; the
+  numbers above were not measured again with these images. A rebuild of one state in a second folder gave the same
+  bytes.
 
 All results with `-O2` on one core:
 

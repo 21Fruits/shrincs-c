@@ -370,7 +370,7 @@ static void chains(uint8_t *vals, const uint16_t *start, const uint16_t *stop, u
 {
 #if !defined(SHRINCS_GENERIC_THASH) && !defined(SHRINCS_FAULT_TEST)
     block b[CHAINS_MAX];
-    uint8_t s[CHAINS_MAX], e[CHAINS_MAX];
+    uint8_t s[CHAINS_MAX] = {0}, e[CHAINS_MAX] = {0};   /* initialised for the compiler's flow analysis */
     for (unsigned i = 0; i < count; i++) {
         uint8_t *p = b[i].b;
         adrs(p, height, index, prf_type ? prf_type : type, prf_type ? prf_w1 : w1, i, 0);
@@ -799,7 +799,7 @@ static int slh_dsa_sign(uint8_t *sig, const bmsg *m, const kctx *k, const uint8_
 static int tree_fold(uint8_t out[N], const uint8_t *cache, uint8_t *fill, const kctx *k, uint8_t layer,
                      uint64_t tree)
 {
-    uint8_t node[N];
+    uint8_t node[N] = {0};                /* written at the top level; initialised for the compiler's flow analysis */
     for (unsigned h = 1; h <= SPHX_XMSS_HEIGHT; h++) {
         uint32_t cnt = 1u << (SPHX_XMSS_HEIGHT - h);
 #ifdef HASH_BATCH
@@ -1074,7 +1074,7 @@ size_t shrincs_cache_bytes(const uint8_t structure[SHRINCS_STRUCTURE_BYTES])
  * recomputed ones (returns 0 otherwise). */
 static int cache_fold(uint8_t out[N], const uint8_t *cache, uint8_t *fill, const kctx *k, int balanced, unsigned d)
 {
-    uint8_t buf[2 * N], a[22], node[N];
+    uint8_t buf[2 * N], a[22], node[N] = {0};   /* initialised for the compiler's flow analysis */
     if (!balanced) {
         memcpy(node, cache + N * cache_slot(0, d, 0), N);               /* spine leaf at depth d */
         for (unsigned j = d; j >= 1; j--) {
