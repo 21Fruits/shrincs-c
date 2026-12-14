@@ -11,6 +11,9 @@
  *   sign       the vector signed with the top tree cache only and with both caches: equal to the reference, times
  *   repeat     RUNS random messages: time with the top tree cache only and with both caches (min/median/max), each
  *              signature verified and both signatures equal
+ *   checked    shrincs_sign_checked (computes every signature twice) against the plain signature, without caches,
+ *              with the top tree cache and with both caches: RUNS random messages, min/median/max, both equal and
+ *              verified
  *   ratio      for several thresholds of the load split (sha_hw_set_slow_ratio): signing with both caches, RUNS
  *              random messages, median time
  *   corrupt    one byte flipped in every tree (a leaf, then an inner node): check fails, signing refused with
@@ -130,6 +133,31 @@ void midcache_task(void *arg)
     printf("SHRINCS mc repeat value %s runs %d | top us %" PRId64 " %" PRId64 " %" PRId64 " | top+mid us %" PRId64
            " %" PRId64 " %" PRId64 "\n", ok(good), RUNS, ta[0], ta[RUNS / 2], ta[RUNS - 1], tb[0], tb[RUNS / 2],
            tb[RUNS - 1]);
+
+    /* checked signing: the whole signature twice, released only if both agree */
+    static const char *const modes[3] = {"none", "top", "top+mid"};
+    for (int md = 0; md < 3; md++) {
+        const uint8_t *tc = md ? top : NULL, *mc = md == 2 ? mid : NULL;
+        int64_t tp[RUNS], tk[RUNS];
+        int gk = 1;
+        for (int i = 0; i < RUNS; i++) {
+            uint8_t msg[32];
+            size_t lk = 0;
+            fill(msg, sizeof msg);
+            tp[i] = sign_timed(sig, &l1, msg, sizeof msg, NULL, 0, v, tc, mc, &r1);
+            shrincs_set_mid_cache(mc);
+            int64_t c0 = esp_timer_get_time();
+            int rk = shrincs_sign_checked(sig2, &lk, msg, sizeof msg, NULL, 0, v->seckey, NULL, NULL, NULL, 0, tc);
+            tk[i] = esp_timer_get_time() - c0;
+            shrincs_set_mid_cache(NULL);
+            gk &= !r1 && !rk && l1 == lk && !memcmp(sig, sig2, lk) &&
+                  shrincs_verify(msg, sizeof msg, sig2, lk, NULL, 0, v->pubkey);
+        }
+        qsort(tp, RUNS, sizeof tp[0], cmp_i64);
+        qsort(tk, RUNS, sizeof tk[0], cmp_i64);
+        printf("SHRINCS mc checked %s value %s runs %d | plain us %" PRId64 " | checked us %" PRId64 " %" PRId64
+               " %" PRId64 "\n", modes[md], ok(gk), RUNS, tp[RUNS / 2], tk[0], tk[RUNS / 2], tk[RUNS - 1]);
+    }
 
     /* load split between the cores */
     static const uint32_t ratios[] = {2, 3, 4, 5, 6, 8, 12};

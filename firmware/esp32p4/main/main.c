@@ -1,5 +1,5 @@
 /*
- * shrincs-c test firmware for the ESP32-P4 (README.md in this folder). One of five programs, chosen at build time:
+ * shrincs-c test firmware for the ESP32-P4 (README.md in this folder). One of six programs, chosen at build time:
  *   measure  (measure.c)  keygen, sign and verify against the reference vectors, timed, with software SHA-256 and
  *                         with the SHA peripheral; prints lines starting with "SHRINCS ".
  *   tearing  (tearing.c)  store-then-sign against a monotonic counter on I2C, for the power-cut test in the
@@ -7,6 +7,7 @@
  *   checked  (checked.c)  cost of shrincs_sign_checked against the plain signature; lines "SHRINCS ck ".
  *   progress (progress.c) cost of the progress callback with the task watchdog on; lines "SHRINCS pg ".
  *   midcache (midcache.c) stateless signing with the middle cache (experiment); lines "SHRINCS mc ".
+ *   speculative (speculative.c) speculative signing while the user confirms (demonstration); lines "SHRINCS sp ".
  * Test keys only. Lab use only; this is not a signing device.
  * Copyright (c) 2026 21 Fruits. MIT License.
  */
@@ -19,6 +20,7 @@ void tearing_task(void *arg);
 void checked_task(void *arg);   /* checked.c, only with -DSHRINCS_FW_MODE=checked */
 void progress_task(void *arg);  /* progress.c, only with -DSHRINCS_FW_MODE=progress */
 void midcache_task(void *arg);  /* midcache.c, only with -DSHRINCS_FW_MODE=midcache */
+void speculative_task(void *arg); /* speculative.c, only with -DSHRINCS_FW_MODE=speculative */
 
 void app_main(void)
 {
@@ -33,6 +35,8 @@ void app_main(void)
     xTaskCreatePinnedToCore(measure_task, "measure", 16 * 1024, NULL, 5, NULL, 0);
 #elif SHRINCS_FW_MEASURE
     xTaskCreate(measure_task, "measure", 16 * 1024, NULL, 5, NULL);
+#elif SHRINCS_FW_SPECULATIVE
+    xTaskCreatePinnedToCore(speculative_task, "speculative", 16 * 1024, NULL, 5, NULL, 0);  /* builds the caches */
 #elif SHRINCS_FW_MIDCACHE
     xTaskCreatePinnedToCore(midcache_task, "midcache", 16 * 1024, NULL, 5, NULL, 0);
 #elif SHRINCS_FW_CHECKED

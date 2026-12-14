@@ -346,8 +346,10 @@ catches it. `make test` runs a sample of 60 positions per signature.
 - **Against:** twice the time. Measured on the ESP32-P4 (2026-12-10, `-O2`, SHA peripheral, median of 5 runs with
   random messages; [details](firmware/esp32p4/README.md#checked-signing-on-a-board)): stateless 8.20 s instead of
   4.10 s, with the top tree cache 6.84 s instead of 3.42 s, stateful with the node cache 1.5 ms instead of 0.7 ms.
-  These are measurements with the hash path before 2026-12-13; with today's faster plain signature the checked one
-  takes twice as long as well (not measured again).
+  With the hash path of 2026-12-13 on two cores (median of 5,
+  [details](firmware/esp32p4/README.md#checked-signing-with-the-hash-path-of-2026-12-13)): stateless 4.61 s instead
+  of 2.30 s, with the top tree cache 3.84 s instead of 1.92 s, with the top tree and the middle cache 3.08 s instead
+  of 1.54 s. The times under 2 s are for the plain signature only.
   Every checked signature was byte-identical to the plain one and verified. A fault that repeats identically in both
   computations, such as a permanent defect of the hash hardware, would pass the comparison. Against that,
   `shrincs_hash_selftest` checks the installed hash, including a platform's hardware hook, against known answers

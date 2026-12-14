@@ -9,7 +9,8 @@ Espressif's emulator. It contains these programs, chosen at build time:
 | `tearing` | Store-then-sign: a stateful signer that takes its leaf index from a monotonic counter on I2C. For the power-cut test in the emulator | lines `SHRINCS st ...`, evaluated by `evaluate_tearing.py` |
 | `checked` | Cost of `shrincs_sign_checked` against the plain signature (below) | lines `SHRINCS ck ...` |
 | `progress` | The progress callback with the task watchdog on (below) | lines `SHRINCS pg ...` |
-| `midcache` | Stateless signing with the middle cache (an experiment, 8.4 MB in PSRAM), both cores (below) | lines `SHRINCS mc ...` |
+| `midcache` | Stateless signing with the middle cache (an experiment, 8.4 MB in PSRAM), both cores; also the checked signature (below) | lines `SHRINCS mc ...` |
+| `speculative` | Speculative signing while the user confirms (a demonstration, below) | lines `SHRINCS sp ...` |
 
 **This is test firmware, not a signing device.**
 - All keys are public test values.
@@ -36,6 +37,8 @@ idf.py -B build-progress -DSDKCONFIG=build-progress/sdkconfig "-DSDKCONFIG_DEFAU
                                                      # progress callback with the task watchdog on (progress.c)
 idf.py -B build-mid -DSDKCONFIG=build-mid/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.o2" -DSHRINCS_FW_MODE=midcache build
                                                      # middle cache, both cores, -O2 (midcache.c, below)
+idf.py -B build-spec -DSDKCONFIG=build-spec/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.o2" -DSHRINCS_FW_MODE=speculative build
+                                                     # speculative signing, both cores, -O2 (speculative.c, below)
 idf.py -B build-tearing -DSHRINCS_FW_MODE=tearing build
 idf.py -B build-wrong   -DSHRINCS_FW_MODE=tearing_wrong_order build   # negative control: sign before incrementing
 idf.py -B build-nohwm   -DSHRINCS_FW_MODE=tearing_no_hwm build        # negative control: no high-water mark
@@ -255,15 +258,17 @@ rejected, the self-test (now also chains and batches against software) passed; e
   node of every tree, the check failed and signing returned `SHRINCS_ERR_CACHE` with the output wiped; flipped back,
   it signed correctly again.
 - Apps (`shrincs_fw.bin`, SHA-256) built from this repository's state: `build`
-  4210d1d6d987a3cc259c08c0b8634f9ea07ae4de558750a8d815c77f662ee1bc,
-  `build-o2` 316b5fc23d6c4848f2d940a735695adcc61ddfbcc8eddaa7ab1e0b199ad3dcc1,
-  `build-generic` 692be8ba46fc1d24983b7b976030f6cfd7efc3ff32b5ab47bb1084b1f5b73391,
-  `build-dual` 3ca47813e75b7563b47a4c977607bc807172a41bb221bbc0cb5f3be5affb06a7,
-  `build-mid` 243e147bdfc758777661f8721e4de07ebf11c8befe49f4aad5859b0844c09ad1. The measured images came from
-  our internal working state, which differs from this one by a hook for fault tests (compiled out in these builds)
-  and by three local arrays that were zero-initialised after the measurement to silence a compiler warning; the
-  numbers above were not measured again with these images. A rebuild of one state in a second folder gave the same
-  bytes.
+  02fea24a70fe7610240dd132ef1d55aaa2d64859b0e6ea7e2f2b0696511c82e8,
+  `build-o2` d5fe7db39e3308e20947bc11a4d2efa4e772bee595a400ff99d2719fcd885441,
+  `build-generic` 6e2e99894a10ec38948353d5c109846a38444ff8e65eae8ac19b0a4ac22ea2ae,
+  `build-dual` 951c2e7441516a52d11c4027d784093ab445be3ba5c902638d520987f6e2f156,
+  `build-mid` 5807976ff864ca7cf49e93b3aecbda228264786ba25a61baa3433a9bbed1247c,
+  `build-spec` 4a4104bd9f9f4f593e7163a65f8b5ce4a1c3f8fabf490b7345425cc04148de71. The measured images came from
+  our internal working state, which differs from this one by a hook for fault tests (compiled out in these builds),
+  by three local arrays that were zero-initialised after the measurement to silence a compiler warning, and by
+  comments; since ESP-IDF stores the SHA-256 of the whole ELF file (debug information included) in the image, such
+  changes alone change these hashes. The numbers on this page were not measured again with these images. A rebuild
+  of one state in a second folder gave the same bytes.
 
 All results with `-O2` on one core:
 
@@ -426,6 +431,59 @@ Clock 400 MHz, compiler -O2, hash path one-block. Heap of one stateless signatur
 
 Limits: one chip, one clock, one board; other tasks and the console run in the background; no cycle counts, no
 side-channel, power or temperature evaluation.
+
+### Checked signing with the hash path of 2026-12-13
+
+Program `midcache`, extended by `shrincs_sign_checked` (library README, "Fault countermeasure"): two cores, SHA
+peripheral, `-O2`, vector key `measure-u31-stateless`, 5 random messages per case, 2026-12-13. Every checked
+signature was byte-identical to the plain one and verified; the device reported 0 errors.
+
+| Stateless, two cores | plain (median) | checked (min / median / max) |
+|---|---|---|
+| without caches | 2.303 s | 4.606 / **4.607** / 4.607 s |
+| with the top tree cache | 1.920 s | 3.840 / **3.841** / 3.841 s |
+| with the top tree and the middle cache | 1.539 s | 3.079 / **3.079** / 3.080 s |
+
+- Exactly twice the plain signature, as expected; the hash self-tests before and after do not show.
+- So only the plain signature is under 2 s; checked it takes at least 3.08 s here. Stateful with the node cache,
+  checked: about 1.5 ms (2026-12-10, below).
+
+### Speculative signing while the user confirms (demonstration)
+
+A device shows the transaction and the user reads it for some seconds before confirming. Program `speculative`
+(`speculative.c`, `-DSHRINCS_FW_MODE=speculative`) starts the stateless, checked signature (both caches, both cores)
+when the user opens the transaction and releases it only after the user confirms. The user is simulated by a timer.
+Rules the program's state machine enforces:
+
+- a computation starts only on a user action on the device (`spec_review`), never on a host request alone;
+- at most one computation per user action: a second start while one runs is refused;
+- only the stateless path (no counter, no leaf is used up), always checked;
+- nothing leaves the signing task before `spec_confirm`; on `spec_decline` the progress callback aborts the
+  computation and the library zeroes the output.
+
+2026-12-13, `-O2`, vector key `measure-u31-stateless`, median of 3 runs per reading time, 0 errors:
+
+| Reading time before confirming | Wait after confirming |
+|---|---|
+| 0 s | 3.085 s |
+| 1 s | 2.084 s |
+| 2 s | 1.084 s |
+| 3 s | 0.084 s |
+| 4 s | 0.00003 s |
+
+- Every released signature was byte-identical to the plain one and verified.
+- Declining after 0.1, 1.5 and 2.9 s: the call returned `SHRINCS_ERR_ABORT` 6.3, 5.9 and 5.5 ms after declining,
+  nothing was released, the output was zeroed.
+- A second start while a computation ran and a host request without a user action were both refused.
+- What it changes: if the user confirms, the device computes nothing with the secret key that it would not compute
+  without speculation, only earlier. If the user declines, it is one computation more (up to the moment of
+  declining). That a host cannot start computations on its own rests only on the rule "start on a user action";
+  a device has to enforce it.
+- Stack: every task that signs needs about 13.3 KB with the hash path of 2026-12-13 (the batch buffers and the leaf
+  buffer). The demonstration overflowed twice while we built it, with an 8 KB signing task and with a reference
+  buffer on the stack; it now uses 16 KB tasks and static buffers.
+
+Limits: one board, a simulated user, 3 runs per case; no display, USB or other load; not for the stateful path.
 
 ### Checked signing on a board
 
