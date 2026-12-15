@@ -43,6 +43,13 @@
  *   signm <seckey> <msg> <ctx> <opt_rand|-> <ctr|-> -> as signt, with the middle cache of midbuild installed
  *   midflip <offset>                                -> flips one byte at offset in every tree of the middle cache
  *                                                      and returns shrincs_mid_cache_check over all trees: "1|0"
+ *   midrefold <offset>                              -> flips one byte at offset (< SHRINCS_TOP_CACHE_BYTES) in every
+ *                                                      tree of the middle cache, recomputes internal nodes from the
+ *                                                      leaves using only pk_seed, and returns shrincs_mid_cache_check
+ *   midtoctou <seckey> <msg> <ctx> <opt_rand|->     -> mutates active layer-3 auth-path sibling after mid_tree_ok and
+ *                                                      before xmss_sign reads mid_cache: "<rc> <len> <wiped> <hit> <l4>"
+ *   midbuildtamper <seckey> <tree>                  -> mutates leaf 0 in external mid_cache mid-build (at half 1 start):
+ *                                                      "<rc> <hit> <tag_ok> <raw_chk> <refold_chk>"
  *   nodebuild <seckey>                              -> shrincs_cache_build: "<result> <1 if cache all zero>"
  * Errors print "ERR <code>".
  * Copyright (c) 2026 21 Fruits. MIT License.
@@ -115,6 +122,95 @@ static int all_zero(const uint8_t *p, size_t n)
     uint8_t acc = 0;
     for (size_t i = 0; i < n; i++) acc |= p[i];
     return acc == 0;
+}
+
+static void refold_mid_tree(uint8_t *tc, const uint8_t pk_seed[16], uint32_t t)
+{
+    uint8_t blk[64] = {0}, adrs[22], d[32];
+    shr_sha256_ctx midstate;
+    memcpy(blk, pk_seed, 16);
+    shr_sha256_init(&midstate);
+    shr_sha256_update(&midstate, blk, 64);
+    for (unsigned h = 1; h < 9; h++) {
+        uint32_t cnt = 1u << (9 - h);
+        size_t ch_base = ((size_t)1 << (9 - (h - 1))) - 2;
+        size_t pa_base = ((size_t)1 << (9 - h)) - 2;
+        for (uint32_t i = 0; i < cnt; i++) {
+            shr_sha256_ctx ctx = midstate;
+            memset(adrs, 0, sizeof adrs);
+            adrs[0] = 3;
+            adrs[5] = (uint8_t)(t >> 24);
+            adrs[6] = (uint8_t)(t >> 16);
+            adrs[7] = (uint8_t)(t >> 8);
+            adrs[8] = (uint8_t)t;
+            adrs[9] = 2;
+            adrs[17] = (uint8_t)h;
+            adrs[18] = (uint8_t)(i >> 24);
+            adrs[19] = (uint8_t)(i >> 16);
+            adrs[20] = (uint8_t)(i >> 8);
+            adrs[21] = (uint8_t)i;
+            shr_sha256_update(&ctx, adrs, sizeof adrs);
+            shr_sha256_update(&ctx, tc + 16 * (ch_base + 2 * (size_t)i), 32);
+            shr_sha256_final(&ctx, d);
+            memcpy(tc + 16 * (pa_base + i), d, 16);
+        }
+    }
+}
+
+static uint8_t *mid_hook_byte;
+static uint32_t mid_hook_tree, mid_hook_kp;
+static int mid_hook_armed, mid_hook_hit, mid_hook_l4_calls;
+static uint8_t mid_hook_xor;
+
+static void mid_tamper_compress(uint32_t h[8], const uint8_t blk[64])
+{
+    /* Match a 102-byte tweaked PRF block (64-byte pk_seed block + 22-byte ADRS + 16-byte sk_seed -> bit len 816). */
+    if (blk[9] == 5 && blk[38] == 0x80 && blk[62] == 0x03 && blk[63] == 0x30) {
+        if (blk[0] == 4 && blk[1] == 0 && blk[2] == 0 && blk[3] == 0 && blk[4] == 0 &&
+            blk[5] == 0 && blk[6] == 0 && blk[7] == 0 && blk[8] == 0) {
+            mid_hook_l4_calls++;
+        }
+        if (mid_hook_armed && !mid_hook_hit && blk[0] == 3 &&
+            blk[1] == 0 && blk[2] == 0 && blk[3] == 0 && blk[4] == 0) {
+            uint32_t tr = ((uint32_t)blk[5] << 24) | ((uint32_t)blk[6] << 16) |
+                          ((uint32_t)blk[7] << 8) | blk[8];
+            uint32_t kp = ((uint32_t)blk[10] << 24) | ((uint32_t)blk[11] << 16) |
+                          ((uint32_t)blk[12] << 8) | blk[13];
+            if (tr == mid_hook_tree && kp == mid_hook_kp) {
+                *mid_hook_byte ^= mid_hook_xor;
+                mid_hook_hit = 1;
+            }
+        }
+    }
+    shr_sha256_compress_sw(h, blk);
+}
+
+static void slh_tree_leaf_for(uint32_t *tree3, uint32_t *leaf3, const uint8_t R[16],
+                              const uint8_t pk[SHRINCS_PUBKEY_BYTES],
+                              const uint8_t *msg, size_t msglen, const uint8_t *ctx, size_t ctxlen)
+{
+    uint8_t hdr[2] = {0, (uint8_t)ctxlen}, inner[32], dd[32], z[4] = {0};
+    shr_sha256_ctx sc;
+    shr_sha256_init(&sc);
+    shr_sha256_update(&sc, R, 16);
+    shr_sha256_update(&sc, pk, 16);
+    shr_sha256_update(&sc, pk + 16, 16);
+    shr_sha256_update(&sc, hdr, 2);
+    shr_sha256_update(&sc, ctx, ctxlen);
+    shr_sha256_update(&sc, pk + 32, 16);
+    shr_sha256_update(&sc, msg, msglen);
+    shr_sha256_final(&sc, inner);
+    shr_sha256_init(&sc);
+    shr_sha256_update(&sc, R, 16);
+    shr_sha256_update(&sc, pk, 16);
+    shr_sha256_update(&sc, inner, 32);
+    shr_sha256_update(&sc, z, 4);
+    shr_sha256_final(&sc, dd);
+    uint64_t tr = 0;
+    for (int i = 0; i < 5; i++) tr = (tr << 8) | dd[17 + i];
+    tr &= (1ull << 36) - 1;
+    *tree3 = (uint32_t)(tr >> 27);
+    *leaf3 = (uint32_t)((tr >> 18) & 511u);
 }
 
 static char line[MAXLINE];
@@ -225,6 +321,78 @@ int main(void)
             if (!mid) { puts("ERR nomid"); continue; }
             for (size_t t = 0; t < SHRINCS_MID_TREES; t++) mid[t * SHRINCS_MID_TREE_BYTES + off] ^= 0x01;
             printf("%d\n", shrincs_mid_cache_check(mid, mid_key, top, 0, SHRINCS_MID_TREES));
+        } else if (!strcmp(tok[0], "midrefold") && nt == 2) {
+            unsigned long off = strtoul(tok[1], NULL, 10) % SHRINCS_TOP_CACHE_BYTES;
+            if (!mid) { puts("ERR nomid"); continue; }
+            for (uint32_t t = 0; t < SHRINCS_MID_TREES; t++) {
+                uint8_t *tc = mid + (size_t)t * SHRINCS_MID_TREE_BYTES;
+                tc[off] ^= 0x01;
+                refold_mid_tree(tc, mid_key + 32, t);
+            }
+            printf("%d\n", shrincs_mid_cache_check(mid, mid_key, top, 0, SHRINCS_MID_TREES));
+        } else if (!strcmp(tok[0], "midtoctou") && nt == 5) {
+            long nm, nc, nr;
+            size_t sl = 0;
+            uint8_t pk[SHRINCS_PUBKEY_BYTES];
+            uint32_t t3 = 0, l3 = 0;
+            if (unhex(a, sizeof a, tok[1]) != SHRINCS_SECKEY_BYTES || (nm = unhex(b, sizeof b, tok[2])) < 0 ||
+                (nc = unhex(c, sizeof c, tok[3])) < 0 || (nr = unhex(d, sizeof d, tok[4])) < 0 ||
+                (nr != 0 && nr != 16)) { puts("ERR arg"); continue; }
+            if (!mid || memcmp(a, mid_key, sizeof mid_key)) { puts("ERR nomid"); continue; }
+            shrincs_pubkey_from_seckey(pk, a);
+            /* Baseline sign without mid_cache to get R and target (tree3, leaf3). */
+            int r0 = shrincs_sign_caches(sig, &sl, b, (size_t)nm, c, (size_t)nc, a, NULL,
+                                         nr ? d : NULL, NULL, 0, top);
+            if (r0 != SHRINCS_OK) { printf("ERR %d\n", r0); continue; }
+            slh_tree_leaf_for(&t3, &l3, sig + 1, pk, b, (size_t)nm, c, (size_t)nc);
+            mid_hook_byte = &mid[(size_t)t3 * SHRINCS_MID_TREE_BYTES + 16 * (510u + (l3 ^ 1u))];
+            mid_hook_tree = t3;
+            mid_hook_kp = l3;
+            mid_hook_xor = 0x01;
+            mid_hook_armed = 1;
+            mid_hook_hit = 0;
+            mid_hook_l4_calls = 0;
+            memset(sig, 0xaa, sizeof sig);
+            sl = 999;
+            shr_sha256_set_compress(mid_tamper_compress);
+            shrincs_set_mid_cache(mid);
+            int r = shrincs_sign_caches(sig, &sl, b, (size_t)nm, c, (size_t)nc, a, NULL,
+                                        nr ? d : NULL, NULL, 0, top);
+            shrincs_set_mid_cache(NULL);
+            shr_sha256_set_compress(NULL);
+            if (mid_hook_hit) *mid_hook_byte ^= mid_hook_xor;
+            mid_hook_armed = 0;
+            printf("%d %zu %d %d %d\n", r, sl, all_zero(sig, SHRINCS_SL_SIG_BYTES),
+                   mid_hook_hit, mid_hook_l4_calls);
+        } else if (!strcmp(tok[0], "midbuildtamper") && nt == 3) {
+            unsigned long tval = strtoul(tok[2], NULL, 10);
+            if (unhex(a, sizeof a, tok[1]) != SHRINCS_SECKEY_BYTES || tval >= SHRINCS_MID_TREES) {
+                puts("ERR arg"); continue;
+            }
+            if (!mid || memcmp(a, mid_key, sizeof mid_key)) { puts("ERR nomid"); continue; }
+            uint32_t t = (uint32_t)tval;
+            uint8_t *tmp = calloc(1, SHRINCS_MID_CACHE_BYTES);
+            if (!tmp) { puts("ERR nomem"); continue; }
+            uint8_t *tc = tmp + (size_t)t * SHRINCS_MID_TREE_BYTES;
+            mid_hook_byte = &tc[16 * 510u];
+            mid_hook_tree = t;
+            mid_hook_kp = 256u;
+            mid_hook_xor = 0x55;
+            mid_hook_armed = 1;
+            mid_hook_hit = 0;
+            mid_hook_l4_calls = 0;
+            shr_sha256_set_compress(mid_tamper_compress);
+            int r = shrincs_mid_cache_build(tmp, a, t, 1);
+            shr_sha256_set_compress(NULL);
+            mid_hook_armed = 0;
+            int tag_ok = memcmp(tc + SHRINCS_TOP_CACHE_BYTES,
+                                mid + (size_t)t * SHRINCS_MID_TREE_BYTES + SHRINCS_TOP_CACHE_BYTES,
+                                SHRINCS_MID_TREE_TAG_BYTES) == 0;
+            int raw_chk = shrincs_mid_cache_check(tmp, a, top, t, 1);
+            refold_mid_tree(tc, a + 32, t);
+            int refold_chk = shrincs_mid_cache_check(tmp, a, top, t, 1);
+            free(tmp);
+            printf("%d %d %d %d %d\n", r, mid_hook_hit, tag_ok, raw_chk, refold_chk);
         } else if (!strcmp(tok[0], "signm") && nt == 6) {
             long nm, nc, nr;
             size_t sl = 0;

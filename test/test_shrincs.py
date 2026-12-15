@@ -398,12 +398,24 @@ def test_mid_cache(cli, keys):
         a = [k["seckey"], s["message"], s["ctx"], s["opt_rand"] or "", "-"]
         check(cli.run("signm", *a) == s["signature"], "stateless signature with middle cache")
     a = [k["seckey"], vecs[0]["message"], vecs[0]["ctx"], vecs[0]["opt_rand"] or "", "-"]
-    for off, what in ((16 * 1000, "leaf"), (0, "inner node")):   # slots 510.. are leaves, 0 is a node of height 8
+    for off, what in ((16 * 1000, "leaf"), (0, "inner node"), (16352, "MAC tag")):   # slots 510.. are leaves, 0 is height 8, 16352.. is MAC tag
         check(cli.run("midflip", str(off)) == "0", "middle cache check misses a flipped %s" % what)
         check(cli.run("signm", *a) == "ERR -4", "signing with a flipped %s not refused" % what)
         check(cli.run("sigzero", str(len(vecs[0]["signature"]) // 2)) == "1", "output not wiped (%s)" % what)
         check(cli.run("midflip", str(off)) == "1", "middle cache not right again after flipping back")
         check(cli.run("signm", *a) == vecs[0]["signature"], "signing after flipping back (%s)" % what)
+    # A leaf flipped and refolded with only public pk_seed preserves internal Merkle consistency and must still fail MAC check.
+    check(cli.run("midrefold", str(16 * 1000)) == "0", "middle cache check misses a refolded forged leaf")
+    check(cli.run("signm", *a) == "ERR -4", "signing with a refolded forged leaf not refused")
+    check(cli.run("sigzero", str(len(vecs[0]["signature"]) // 2)) == "1", "output not wiped (refolded forged leaf)")
+    check(cli.run("midrefold", str(16 * 1000)) == "1", "middle cache not right again after restoring refolded leaf")
+    check(cli.run("signm", *a) == vecs[0]["signature"], "signing after restoring refolded leaf")
+    # Live signing-time TOCTOU mutation (after mid_tree_ok, before xmss_sign reads auth path) must fail with 0 top-layer WOTS calls.
+    check(cli.run("midtoctou", k["seckey"], vecs[0]["message"], vecs[0]["ctx"], vecs[0]["opt_rand"] or "") == "-4 0 1 1 0",
+          "signing-time TOCTOU tamper not caught before top-layer WOTS signing")
+    # Build-time external memory mutation (after half 0 is written out) must not corrupt the generated MAC tag.
+    check(cli.run("midbuildtamper", k["seckey"], "0") == "0 1 1 0 0",
+          "build-time external memory tamper leaked into generated MAC")
     print("middle cache: %d stateless vectors of key %s" % (len(vecs), key))
 
 

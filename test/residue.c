@@ -1,7 +1,7 @@
 /* Which secrets are still on the stack after a call into the library? (make test-residue; Linux with glibc)
  * Each call runs on a stack of its own (ucontext) that was filled with a pattern before. Afterwards the used part is
  * searched for
- *   - sk_seed and sk_prf, and sk_prf xored with the HMAC pads,
+ *   - sk_seed and sk_prf, sk_prf xored with the HMAC pads, and the middle-cache MAC key kmac (and kmac xored with pads),
  *   - after a stateful signature: every WOTS+C chain value of the leaf below the one in the signature. These stay
  *     secret; the program computes them itself from the key with SHA-256 and checks them against the signature.
  * Each value is searched as it is, in two halves, and as it lies in the SHA-256 message schedule (32-bit words with
@@ -31,8 +31,38 @@ static uint8_t *cache;
 static uint64_t ctr;
 static int op, rc, found, harness_errors;
 
-enum { OP_KEYGEN, OP_SIGN, OP_SIGN_CACHED, OP_SIGN_STATELESS, OP_CACHE_BUILD, OP_VERIFY, OP_TOP_BUILD, OP_SIGN_TOP };
+enum {
+    OP_KEYGEN, OP_SIGN, OP_SIGN_CACHED, OP_SIGN_STATELESS, OP_CACHE_BUILD, OP_VERIFY,
+    OP_TOP_BUILD, OP_SIGN_TOP, OP_MID_BUILD, OP_MID_CHECK, OP_SIGN_MID
+};
 static uint8_t top[SHRINCS_TOP_CACHE_BYTES];
+static uint8_t *mid;
+static uint32_t mid_tree;
+
+static uint32_t stateless_mid_tree(const uint8_t R[16])
+{
+    uint8_t hdr[2] = {0, 3}, inner[32], d[32], z[4] = {0};
+    shr_sha256_ctx c;
+    shr_sha256_init(&c);
+    shr_sha256_update(&c, R, 16);
+    shr_sha256_update(&c, pk, 16);
+    shr_sha256_update(&c, pk + 16, 16);
+    shr_sha256_update(&c, hdr, 2);
+    shr_sha256_update(&c, CTX, 3);
+    shr_sha256_update(&c, pk + 32, 16);
+    shr_sha256_update(&c, MSG, 7);
+    shr_sha256_final(&c, inner);
+    shr_sha256_init(&c);
+    shr_sha256_update(&c, R, 16);
+    shr_sha256_update(&c, pk, 16);
+    shr_sha256_update(&c, inner, 32);
+    shr_sha256_update(&c, z, 4);
+    shr_sha256_final(&c, d);
+    uint64_t tree = 0;
+    for (int i = 0; i < 5; i++) tree = (tree << 8) | d[17 + i];
+    tree &= (1ull << 36) - 1;
+    return (uint32_t)(tree >> 27);
+}
 
 static void work(void)
 {
@@ -44,6 +74,13 @@ static void work(void)
     case OP_CACHE_BUILD: rc = shrincs_cache_build(cache, cachelen, sk); break;
     case OP_TOP_BUILD: rc = shrincs_top_cache_build(top, sk); break;
     case OP_SIGN_TOP: rc = shrincs_sign_caches(sig, &siglen, MSG, 7, CTX, 3, sk, NULL, NULL, NULL, 0, top); break;
+    case OP_MID_BUILD: rc = shrincs_mid_cache_build(mid, sk, mid_tree, 1); break;
+    case OP_MID_CHECK: rc = shrincs_mid_cache_check(mid, sk, top, mid_tree, 1) == 1 ? 0 : -1; break;
+    case OP_SIGN_MID:
+        shrincs_set_mid_cache(mid);
+        rc = shrincs_sign_caches(sig, &siglen, MSG, 7, CTX, 3, sk, NULL, NULL, NULL, 0, top);
+        shrincs_set_mid_cache(NULL);
+        break;
     default: rc = shrincs_verify(MSG, 7, sig, siglen, CTX, 3, pk) == 1 ? 0 : -1; break;
     }
 }
@@ -138,7 +175,8 @@ static int find_chain_secrets(size_t used)
 
 static void scan(const char *title, size_t used, int stateful_signature)
 {
-    uint8_t x[16];
+    uint8_t x[16], kmac[32];
+    shr_sha256_ctx mc;
     int c = 0;
     printf("  %-34s stack used %5zu bytes\n", title, used);
     if (rc) { printf("    HARNESS ERROR: call failed (%d)\n", rc); harness_errors++; }
@@ -148,6 +186,21 @@ static void scan(const char *title, size_t used, int stateful_signature)
     c += find_secret(x, used, "sk_prf xor ipad");
     for (int i = 0; i < 16; i++) x[i] = sk[16 + i] ^ 0x5c;
     c += find_secret(x, used, "sk_prf xor opad");
+    shr_sha256_init(&mc);
+    shr_sha256_update(&mc, (const uint8_t *)"SHRINCS-MID-CACHE-KEY-V1", 24);
+    shr_sha256_update(&mc, sk, 16);
+    shr_sha256_update(&mc, sk + 32, 16);
+    shr_sha256_final(&mc, kmac);
+    c += find_secret(kmac, used, "mid kmac[0..15]");
+    c += find_secret(kmac + 16, used, "mid kmac[16..31]");
+    for (int i = 0; i < 16; i++) x[i] = kmac[i] ^ 0x36;
+    c += find_secret(x, used, "mid kmac[0..15] xor ipad");
+    for (int i = 0; i < 16; i++) x[i] = kmac[16 + i] ^ 0x36;
+    c += find_secret(x, used, "mid kmac[16..31] xor ipad");
+    for (int i = 0; i < 16; i++) x[i] = kmac[i] ^ 0x5c;
+    c += find_secret(x, used, "mid kmac[0..15] xor opad");
+    for (int i = 0; i < 16; i++) x[i] = kmac[16 + i] ^ 0x5c;
+    c += find_secret(x, used, "mid kmac[16..31] xor opad");
     if (stateful_signature) c += find_chain_secrets(used);
     found += c;
 }
@@ -175,6 +228,14 @@ int main(void)
             scan("sign (stateless)", run(OP_SIGN_STATELESS), 0);
             scan("top_cache_build", run(OP_TOP_BUILD), 0);
             scan("sign (stateless, top tree cache)", run(OP_SIGN_TOP), 0);
+            mid = calloc(1, SHRINCS_MID_CACHE_BYTES);
+            if (!mid) return 2;
+            mid_tree = stateless_mid_tree(sig + 1);
+            scan("mid_cache_build (1 tree)", run(OP_MID_BUILD), 0);
+            scan("mid_cache_check (1 tree)", run(OP_MID_CHECK), 0);
+            scan("sign (stateless, top+mid cache)", run(OP_SIGN_MID), 0);
+            free(mid);
+            mid = NULL;
         }
         free(cache);
     }
