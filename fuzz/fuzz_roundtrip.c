@@ -49,7 +49,7 @@ static size_t expected_len(size_t k, const uint64_t *ctr)
         if (*ctr >= (1ull << depth)) return SHRINCS_SL_SIG_BYTES;
         leaf_depth = depth;
     }
-    unsigned bits = leaf_depth < 64 ? leaf_depth : 64;
+    unsigned bits = leaf_depth < 32 ? leaf_depth : 32;   /* leaf index of at most 32 bits (upstream #167) */
     return 1 + 16 + (bits + 7) / 8 + 2 + 512 + 16 * (size_t)leaf_depth;
 }
 
