@@ -100,7 +100,7 @@ void shrincs_set_progress(shrincs_progress_fn f, void *user);
 void shrincs_set_parallel(shrincs_parallel_fn f);
 ```
 
-Sizes: public key 48 bytes, secret key 82 bytes, stateful signature 548 to 4619 bytes, stateless signature 5777 bytes.
+Sizes: public key 48 bytes, secret key 82 bytes, stateful signature 548 to 4615 bytes, stateless signature 5777 bytes.
 The signature buffer must always hold 5777 bytes: a counter past the last leaf is not an error, the call then
 returns a stateless signature.
 
@@ -123,10 +123,10 @@ What `make test` checks, with values that do not come from this code:
    and signatures must match byte for byte.
 3. **Extra vectors** from the same upstream reference: every leaf of the unbalanced depth-3 and balanced
    depth-1 trees and four of eight leaves of a balanced depth-3 tree, counters past the last leaf, leaves at depth
-   64, 65 and 70 (8-byte index), message lengths at SHA-256 block borders, ctx lengths 0, 1, 3, 14, 17 and 255,
+   64, 65 and 70 (4-byte index), message lengths at SHA-256 block borders, ctx lengths 0, 1, 3, 14, 17 and 255,
    `opt_rand`.
 4. **Rejection:** every valid signature must fail after one changed byte (9 positions), when shortened, extended or
-   empty, and with another message, ctx or key. Key generation and signing refuse an unknown shape, a balanced depth above 64 and a
+   empty, and with another message, ctx or key. Key generation and signing refuse an unknown shape, a balanced depth above 32 and a
    depth of 0, as the specification requires.
 5. **Node cache:** the same signatures with the cache; a cache with one changed byte (5 positions per key) is
    rejected by `shrincs_cache_check`. **Top tree cache:** every stateless signature of the vectors is the same

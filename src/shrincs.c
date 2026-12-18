@@ -27,8 +27,8 @@
 #define SPHX_FORS_COUNT 14
 #endif
 #define FXMSS_HEIGHT 255
-#define BXMSS_MAX_DEPTH 64
-#define FXMSS_INDEX_BITS 64
+#define BXMSS_MAX_DEPTH 32
+#define FXMSS_INDEX_BITS 32
 
 /* ---- Derived constants ---- */
 #define W_MAX 15                                   /* 2^chain_bits - 1, both WOTS variants */
@@ -45,7 +45,7 @@
 #define FXMSS_SIGNATURE_SIZE_MIN (2 + WOTS_C_CHAINS_SIZE + N)
 #define FXMSS_SIGNATURE_SIZE_MAX (2 + WOTS_C_CHAINS_SIZE + N * FXMSS_HEIGHT)
 #define SF_SIGNATURE_SIZE_MIN (1 + N + 1 + FXMSS_SIGNATURE_SIZE_MIN)
-#define SF_SIGNATURE_SIZE_MAX (1 + N + 8 + FXMSS_SIGNATURE_SIZE_MAX)
+#define SF_SIGNATURE_SIZE_MAX (1 + N + (FXMSS_INDEX_BITS + 7) / 8 + FXMSS_SIGNATURE_SIZE_MAX)
 #define FORS_DIGEST_SIZE ((SPHX_FORS_COUNT * SPHX_FORS_HEIGHT + 7) / 8)   /* 17 = ceil(10*13 / 8) */
 #define FORS_SIGNATURE_SIZE (N * SPHX_FORS_COUNT * (SPHX_FORS_HEIGHT + 1))
 #define SPHX_TREE_INDEX_BITS (SPHX_XMSS_HEIGHT * (SPHX_LAYER_COUNT - 1)) /* 36 */
@@ -1020,11 +1020,11 @@ static void fxmss_node(uint8_t out[N], const kctx *k, uint64_t index, uint8_t he
         return;
     }
     {
-        unsigned levels = depth - node_depth;                  /* 1..64 */
+        unsigned levels = depth - node_depth;                  /* 1..BXMSS_MAX_DEPTH */
         uint8_t stack[BXMSS_MAX_DEPTH + 1][N];
         uint8_t sh[BXMSS_MAX_DEPTH + 1];                       /* height above the leaves */
         unsigned top = 0;
-        uint64_t first = levels >= 64 ? 0 : index << levels;  /* levels == 64 only for the root of BXMSS 64 */
+        uint64_t first = levels >= 64 ? 0 : index << levels;  /* the guards stay for a wider FXMSS_INDEX_BITS */
         uint64_t count_minus_1 = levels >= 64 ? UINT64_MAX : (1ull << levels) - 1;
         uint8_t leaf_height = (uint8_t)(FXMSS_HEIGHT - depth);
         for (uint64_t i = 0;; i++) {
@@ -1232,7 +1232,7 @@ static int leaf_select(uint64_t *index, uint8_t *height, const uint8_t s[2], con
         if (*ctr < depth)  { *index = 1; *height = (uint8_t)(FXMSS_HEIGHT - 1 - *ctr); return 1; }
         return 0;
     }
-    if (depth >= FXMSS_INDEX_BITS || *ctr < (1ull << depth)) {
+    if (*ctr < (1ull << depth)) {                       /* depth <= BXMSS_MAX_DEPTH = 32 */
         *index = *ctr;
         *height = (uint8_t)(FXMSS_HEIGHT - depth);
         return 1;

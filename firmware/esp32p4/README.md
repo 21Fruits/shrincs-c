@@ -228,6 +228,14 @@ The faster firmware signs more between two cuts: in the forbidden-order control 
 after 85 of the 100 planned cuts and switched to the stateless path, so the model had nothing left to cut; we
 stopped the run there. In the deleted-counter run the counter was gone before more than one cut was due.
 
+### On a board, 2026-12-18: 32-bit leaf index (upstream #167)
+
+After SHRINCS/shrincs-bip#167 (merged 2026-12-15, checked against upstream `main` at `e31cdfe`) the FXMSS leaf index
+has at most 32 bits, so a stateful signature with a leaf deeper than 32 is 4 bytes shorter: `authors-6-uxmss255-leaf254`
+now has 4615 bytes instead of the 4619 in the tables below, which were measured with the earlier 8-byte index.
+Program `measure`, `-Og`, same board: all 86 values matched the authors' reference (regenerated from upstream
+`main`), every altered copy was rejected, 0 errors. Signing times are unchanged (stateless 2.791 s, median of 5).
+
 ### On a board, 2026-12-13: chains, batches, two cores
 
 Same board (Waveshare ESP32-P4-Pico, chip revision v3.2, 400 MHz, ESP-IDF 6.1.1, GCC 15.2.0, hash code `-O3` from
@@ -258,12 +266,12 @@ rejected, the self-test (now also chains and batches against software) passed; e
   node of every tree, the check failed and signing returned `SHRINCS_ERR_CACHE` with the output wiped; flipped back,
   it signed correctly again.
 - Apps (`shrincs_fw.bin`, SHA-256) built from this repository's state: `build`
-  02fea24a70fe7610240dd132ef1d55aaa2d64859b0e6ea7e2f2b0696511c82e8,
-  `build-o2` d5fe7db39e3308e20947bc11a4d2efa4e772bee595a400ff99d2719fcd885441,
-  `build-generic` 6e2e99894a10ec38948353d5c109846a38444ff8e65eae8ac19b0a4ac22ea2ae,
-  `build-dual` 951c2e7441516a52d11c4027d784093ab445be3ba5c902638d520987f6e2f156,
-  `build-mid` 5807976ff864ca7cf49e93b3aecbda228264786ba25a61baa3433a9bbed1247c,
-  `build-spec` 4a4104bd9f9f4f593e7163a65f8b5ce4a1c3f8fabf490b7345425cc04148de71. The measured images came from
+  ab42d4b298520fd6c6c2ee6ae9d2ca2c348e3b69cecddc72fc3c0b47f8ca35d5,
+  `build-o2` a1c7142a7772e4a565337548841ac97bd0aa76eaad542704879f668808b0153f,
+  `build-generic` 3c65d40bca8f215360cd52c01e6df07dba2d930e7ed731be3a5882381e42ec3a,
+  `build-dual` 276d5ebeceb3336f8e24cce6627ee21c9d79d40030b97780c9088dd5ad77f1a8,
+  `build-mid` f2b2ce1e8ae3aa20093ef0039be2903fb8858dd7454a46c9fb8ea25bf152eb0a,
+  `build-spec` 79d8526c5d301d30cf23db88ba583f085c28e7adac7fdb9072200023e341deb8. The measured images came from
   our internal working state, which differs from this one by a hook for fault tests (compiled out in these builds),
   by three local arrays that were zero-initialised after the measurement to silence a compiler warning, and by
   comments; since ESP-IDF stores the SHA-256 of the whole ELF file (debug information included) in the image, such

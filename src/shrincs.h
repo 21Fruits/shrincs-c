@@ -21,7 +21,7 @@ extern "C" {
 #define SHRINCS_PUBKEY_BYTES      48
 #define SHRINCS_SL_SIG_BYTES      5777   /* stateless signature */
 #define SHRINCS_SF_SIG_BYTES_MIN  548    /* stateful signature, leaf at depth 1 */
-#define SHRINCS_SF_SIG_BYTES_MAX  4619   /* stateful signature, leaf at depth 255 */
+#define SHRINCS_SF_SIG_BYTES_MAX  4615   /* stateful signature, leaf at depth 255 (4-byte leaf index) */
 #define SHRINCS_SIG_BYTES_MAX     SHRINCS_SL_SIG_BYTES
 #define SHRINCS_CTX_BYTES_MAX     255
 

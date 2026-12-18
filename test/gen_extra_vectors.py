@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Extra SHRINCS vectors from the authors' Python reference (github.com/SHRINCS/shrincs-bip, commit 4a01ad5,
+"""Extra SHRINCS vectors from the authors' Python reference (github.com/SHRINCS/shrincs-bip, main at commit e31cdfe (after pull request #167),
 impl/shrincs.py, CC0-1.0 OR MIT), beyond their own vectors/: message lengths across SHA-256 block borders,
 non-empty and maximal ctx, opt_rand, every leaf of small trees, out-of-range counters, and an unbalanced
-tree deeper than 64 (8-byte leaf index). Seeds are derived from public labels, as in the authors' generator.
+tree deeper than 32 (the 4-byte leaf index of upstream #167). Seeds are derived from public labels, as in the authors' generator.
 
-Run it inside a checkout of github.com/SHRINCS/shrincs-bip at commit 4a01ad5 (the reference is the authors' code;
+Run it inside a checkout of github.com/SHRINCS/shrincs-bip at commit e31cdfe (the reference is the authors' code;
 we run it in a separate environment):
     cd <shrincs-bip checkout> && python3 <this file> > extra.json
 Output: test/vectors/extra.json
@@ -41,7 +41,7 @@ SIGNS = [
     ("extra-b1", 0, 5, 0, None),
     ("extra-b1", 1, 5, 0, None),
     ("extra-b1", None, 64, 0, "r2"),      # explicit stateless with opt_rand
-    ("extra-u70", 63, 7, 0, None),        # leaf depth 64: 8-byte index
+    ("extra-u70", 63, 7, 0, None),        # leaf depth 64: 4-byte index
     ("extra-u70", 64, 7, 0, None),        # leaf depth 65
     ("extra-u70", 69, 7, 0, None),        # leaf depth 70, index 1
     ("extra-u70", 70, 7, 0, None),        # leaf depth 70, index 0
@@ -63,7 +63,7 @@ def label_bytes(label, n):
 
 def main():
     keys = {}
-    out = {"source": "SHRINCS reference impl/shrincs.py, commit 4a01ad55578d83931ffa4b29f6a8931691725a12",
+    out = {"source": "SHRINCS reference impl/shrincs.py, SHRINCS/shrincs-bip main at commit e31cdfe",
            "keys": [], "signatures": []}
     for label, shape, depth in KEYS:
         seed = label_bytes(label, 48)

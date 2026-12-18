@@ -29,9 +29,9 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VEC = os.path.join(ROOT, "test", "vectors")
-FINGERPRINTS = {  # vectors/*.csv.fp in github.com/SHRINCS/shrincs-bip at commit 4a01ad5
+FINGERPRINTS = {  # vectors/*.csv.fp in github.com/SHRINCS/shrincs-bip at commit e31cdfe (main, after #167)
     "keygen.csv": "bb95274a3fdcca72c7743fe0f4336827e62bab92f8a048320edacfc0548f672a",
-    "signatures_valid.csv": "d63891b6bbc7076b8e7b2b7e8c8e6a8ed346d45f1b2f77c2d37f49a9e21c364a",
+    "signatures_valid.csv": "7db1e21015b7bba6b8b70dc9e547038472ef9c86644086ffaf93d5c8154cd279",
 }
 # Negative vectors from the open pull request SHRINCS/shrincs-bip#144 at commit eec73d1 (provisional, replaced by the
 # merged state once it lands): vectors/*.csv.fp of that commit.
@@ -101,11 +101,22 @@ def test_pr144(cli):
             check(hashlib.sha256(f.read()).hexdigest() == fp, "fingerprint pr144/" + name)
         with open(path, encoding="utf-8", newline="") as f:
             rows[name] = list(csv.DictReader(f))
+    old_width = 0
     for i, row in enumerate(rows["signatures_valid.csv"], 1):
         ctr = row["state_ctr"] if row["state_ctr"] != "" else "-"
+        sig = bytes.fromhex(row["signature"])
+        if sig[0] != 255 and 255 - sig[0] > 32:
+            # #144 predates #167: a leaf deeper than 32 carries an 8-byte index there, a 4-byte one here. Such a
+            # signature must now be refused; it is checked again once #144 is rebased onto #167.
+            check(not cli.verify(row["pubkey"], row["message"], row["ctx"], row["signature"]),
+                  "PR 144 valid signature %d with an 8-byte leaf index accepted" % i)
+            old_width += 1
+            continue
         check(cli.run("sign", row["seckey"], row["message"], row["ctx"], row["opt_rand"], ctr) == row["signature"],
               "PR 144 valid signature %d reproduced" % i)
         check(cli.verify(row["pubkey"], row["message"], row["ctx"], row["signature"]), "PR 144 valid signature %d" % i)
+    print("PR 144 vectors: %d valid signatures with a leaf deeper than 32 use the old 8-byte index and are refused"
+          % old_width)
     for i, row in enumerate(rows["signatures_invalid.csv"], 1):
         out = cli.run("verify", row["pubkey"], row["message"], row["ctx"], row["signature"])
         check(out != "1", "PR 144 invalid vector %d accepted: %s" % (i, row["comment"]))
@@ -193,7 +204,8 @@ def test_extra(cli):
     # Structural rejections on the signer side.
     sk = keys["extra-u3"]["seckey"]
     check(cli.run("keygen", "00" * 48, "0200").startswith("ERR -1"), "unknown shape accepted")
-    check(cli.run("keygen", "00" * 48, "0141").startswith("ERR -1"), "balanced depth 65 accepted")
+    for structure in ("0121", "0141"):                # BXMSS_MAX_DEPTH is 32 (upstream #167)
+        check(cli.run("keygen", "00" * 48, structure).startswith("ERR -1"), "balanced depth above 32 accepted, " + structure)
     for structure in ("0000", "0100"):                # depth 0 is forbidden for both shapes (upstream #157)
         check(cli.run("keygen", "00" * 48, structure).startswith("ERR -1"), "depth 0 accepted, " + structure)
         zero = sk[:128] + structure + sk[132:]
@@ -237,7 +249,7 @@ def test_calls(cli, keys):
     check(len(out) == 5 and out[:2] == ["96", str(siglen)], "costc command")
     # A cache pointer with length 0 must be refused. Balanced trees deeper than 16 have no node cache
     # (size 0), so the length alone would match there; the key material of these secret keys is arbitrary.
-    for structure in ("0003", "0111", "0140"):
+    for structure in ("0003", "0111", "0120"):
         odd = sk[:128] + structure + sk[132:]
         check(cli.run("signc0", odd, "0") == "ERR -4", "cache of length 0 accepted, structure " + structure)
 
