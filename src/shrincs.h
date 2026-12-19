@@ -89,17 +89,25 @@ int shrincs_top_cache_build(uint8_t cache[SHRINCS_TOP_CACHE_BYTES], const uint8_
 /* 1 if every node in the cache is consistent and the root equals the public key's sl_root, else 0. */
 int shrincs_top_cache_check(const uint8_t cache[SHRINCS_TOP_CACHE_BYTES], const uint8_t pubkey[SHRINCS_PUBKEY_BYTES]);
 /* Middle cache (experiment, 2026-12-13): all SHRINCS_MID_TREES trees of the second-highest layer of the hypertree,
- * SHRINCS_MID_TREE_BYTES each in the layout of the top tree cache (about 8.4 MB in all), so that stateless signing
- * reads that layer's authentication path as well. The root of such a tree is signed by a one-time key of the top
- * layer, so a wrong cache could make that key sign a wrong value: signing therefore checks the tree it uses (nodes
- * against leaves, root against the top tree cache, about 1350 compressions) and fails with SHRINCS_ERR_CACHE
- * before anything is signed with the top layer; it also compares the resulting root with the public key.
+ * SHRINCS_MID_TREE_BYTES each (the 16352-byte tree layout followed by a 32-byte domain-separated HMAC-SHA256 tag over
+ * (pk_seed, tree index, Merkle root), 8 388 608 bytes / 8.0 MiB in all), so that stateless signing reads that layer's
+ * authentication path as well. The root of such a tree is signed by a one-time key of the top layer, so a wrong cache
+ * could make that key sign a wrong value: shrincs_mid_cache_build computes and folds each tree in trusted stack RAM
+ * (write-only to cache) before tagging its root; signing checks the cached tree (folding leaves to root and verifying
+ * the keyed MAC, 518 compressions inside signing / 519 in standalone shrincs_mid_cache_check) and re-verifies the MAC
+ * directly on the reconstructed root in trusted stack RAM after layer-3 xmss_pk_from_sig (7 compressions, 525 total)
+ * before invoking the top-layer one-time key, failing with SHRINCS_ERR_CACHE and wiping sig on any mismatch; it also
+ * compares the resulting root with the public key.
+ * Trust boundary: stack, seckey, top_cache, and sig are assumed to reside in trusted internal RAM; mid_cache may live
+ * in untrusted external storage (PSRAM, flash, or host). Because shrincs_set_mid_cache takes no length argument,
+ * callers migrating from the earlier 16352-byte/tree format must regenerate and validate caches before installation.
  * shrincs_mid_cache_build fills trees first .. first+count-1 (the cache argument is the whole array; parts may be
- * built separately), shrincs_mid_cache_check checks them against a top tree cache that was checked with
- * shrincs_top_cache_check (1 if all are right). shrincs_set_mid_cache installs the cache for stateless signing with
- * a top tree cache (shrincs_sign_caches, shrincs_sign_checked); NULL (default) turns it off. Global setting. */
+ * built separately), shrincs_mid_cache_check verifies them (1 if all are authentic and consistent; top_cache is kept
+ * for API compatibility). shrincs_set_mid_cache installs the cache for stateless signing with a top tree cache
+ * (shrincs_sign_caches, shrincs_sign_checked); NULL (default) turns it off. Global setting. */
 #define SHRINCS_MID_TREES 512u
-#define SHRINCS_MID_TREE_BYTES 16352u
+#define SHRINCS_MID_TREE_TAG_BYTES 32u
+#define SHRINCS_MID_TREE_BYTES (SHRINCS_TOP_CACHE_BYTES + SHRINCS_MID_TREE_TAG_BYTES)
 #define SHRINCS_MID_CACHE_BYTES ((size_t)SHRINCS_MID_TREES * SHRINCS_MID_TREE_BYTES)
 int shrincs_mid_cache_build(uint8_t *cache, const uint8_t seckey[SHRINCS_SECKEY_BYTES], uint32_t first,
                             uint32_t count);
