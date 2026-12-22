@@ -10,8 +10,9 @@
    Stateless signatures must also be the same bytes with the top tree cache; that cache with one changed byte is
    rejected by its check.
 5. Rejections that isolate single checks of the verifier: signatures from the reference whose WOTS+C index set
-   does not have the constant sum (test/vectors/sumcheck.json, test/gen_sum_vectors.py), and a ctx of 256 bytes
-   (built so that, without the length check, it would hash exactly like a valid signature with an empty ctx).
+   does not have the constant sum (test/vectors/sumcheck.json, test/gen_sum_vectors.py), signatures at the first
+   leaf index past the end of the tree (test/vectors/indexcheck.json, test/gen_index_vectors.py), and a ctx of 256
+   bytes (built so that, without the length check, it would hash exactly like a valid signature with an empty ctx).
 6. Calling conventions: an empty message and an empty ctx passed as NULL pointers give the same signature as empty
    buffers; a cache pointer with length 0 is refused, also for structures that have no node cache; the cost
    commands of the test driver run (they pass a NULL ctx).
@@ -232,6 +233,14 @@ def test_sumcheck(cli):
     for s in data["signatures"]:
         check(not cli.verify(s["pubkey"], s["message"], s["ctx"], s["signature"]),
               "wrong WOTS+C sum accepted: %s ctr %s" % (s["key"], s["state_ctr"]))
+
+
+def test_indexcheck(cli):
+    with open(os.path.join(VEC, "indexcheck.json"), encoding="utf-8") as f:
+        data = json.load(f)
+    for s in data["signatures"]:
+        check(not cli.verify(s["pubkey"], s["message"], s["ctx"], s["signature"]),
+              "leaf index out of range accepted: depth %d index %d" % (s["leaf_depth"], s["leaf_index"]))
 
 
 def test_calls(cli, keys):
@@ -477,6 +486,7 @@ def main():
     keys = test_extra(cli)
     test_calls(cli, keys)
     test_sumcheck(cli)
+    test_indexcheck(cli)
     test_pr144(cli)
     test_checked(cli, keys)
     test_checked_grind(cli, keys)

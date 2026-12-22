@@ -20,10 +20,10 @@ Please read this before using anything here.
 - **What our tests show:** the code computes the same bytes as the authors' reference on every vector we have and on
   every fuzzing input we compared.
 - **What they do not show:** that the scheme is secure, or that this code has no defects outside the tested cases.
-  We checked the tests by removing single checks from the verifier (mutation tests): the WOTS+C constant-sum check
-  and the ctx length check are now covered by dedicated vectors; removing the leaf-index range check or the
-  minimum/maximum signature length is still not noticed (without a hash collision neither changes a result; the
-  exact length check covers the rest).
+  We checked the tests by removing single checks from the verifier (mutation tests): the WOTS+C constant-sum check,
+  the leaf-index range check and the ctx length check are now covered by dedicated vectors; removing the
+  minimum/maximum signature length is still not noticed (it does not change a result; the exact length check covers
+  it).
 - **The library does not verify its own signatures and does not check the integrity of the secret key.** Since
   `4a01ad5` the specification requires (MUST) that a secret key is not modified between key generation and signing;
   the caller has to provide that. Against computation faults, which the specification also requires on hardware
@@ -132,8 +132,10 @@ What `make test` checks, with values that do not come from this code:
    rejected by `shrincs_cache_check`. **Top tree cache:** every stateless signature of the vectors is the same
    bytes with it; with one changed byte (7 positions, two keys) it is rejected by `shrincs_top_cache_check`.
 6. **Single checks of the verifier:** four signatures from a modified reference whose WOTS+C index set does not have
-   the constant sum (`test/gen_sum_vectors.py`; the reference accepts them only without its sum check), and a ctx
-   of 256 bytes built to hash like a valid signature with an empty ctx. Both must be rejected.
+   the constant sum (`test/gen_sum_vectors.py`; the reference accepts them only without its sum check), four at the
+   first leaf index past the end of the tree, under keys made to fit (`test/gen_index_vectors.py`; the reference
+   accepts them only without its range check), and a ctx of 256 bytes built to hash like a valid signature with an
+   empty ctx. All must be rejected.
 7. **Calling conventions:** an empty message and an empty ctx passed as `NULL` give the same signature as empty
    buffers, and a cache pointer with length 0 is refused, also for structures that have no node cache. Both were
    defects we found in a review of our own code on 2026-12-09 (undefined behaviour, and a read outside the cache
