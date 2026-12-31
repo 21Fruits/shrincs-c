@@ -311,6 +311,12 @@ per-tree layout (8 372 224 bytes total) must be regenerated before use.
   with both cores; not yet re-measured on hardware after switching to trusted-stack folding). Callers must keep stack,
   `seckey`, `top_cache`, and `sig` in trusted internal RAM, and validate cache size/format before calling
   `shrincs_set_mid_cache` (which takes no length parameter).
+- **Limit:** the tag shows that a tree is the one that was built, not that it was built correctly. A computation fault
+  while building gets a valid tag, and `shrincs_sign_checked` does not notice it, because both computations read the
+  same cache. Where faults are a concern, build the cache twice and compare the two before use.
+- **Defect until 2026-12-31:** the check of the root compared nothing: signing any root and recovering the key gives
+  the same key. A tree changed and refolded with public values passed, and a top-layer one-time key signed a wrong
+  root. Reported and fixed in [#1](https://github.com/21Fruits/shrincs-c/pull/1).
 - **Tests:** `make test` builds and checks the whole cache for one key, signs its stateless vector byte-identically,
   mutates all 512 trees together across four cases (flipped leaf, flipped inner node, flipped MAC tag byte, and a
   forged leaf refolded with public `pk_seed` — checking combined rejection, `SHRINCS_ERR_CACHE` on the stateless vector,

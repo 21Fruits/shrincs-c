@@ -265,16 +265,19 @@ rejected, the self-test (now also chains and batches against software) passed; e
   signature verified and equal to the one without the middle cache). With one byte flipped in a leaf or an inner
   node of every tree, the check failed and signing returned `SHRINCS_ERR_CACHE` with the output wiped; flipped back,
   it signed correctly again.
+  These times, and all others on this page with the middle cache, are from the cache format before 2026-12-31, whose
+  check of the tree root was not effective (main README, *Middle cache*). The current format is not measured yet.
 - Apps (`shrincs_fw.bin`, SHA-256) built from this repository's state: `build`
-  ab42d4b298520fd6c6c2ee6ae9d2ca2c348e3b69cecddc72fc3c0b47f8ca35d5,
-  `build-o2` a1c7142a7772e4a565337548841ac97bd0aa76eaad542704879f668808b0153f,
-  `build-generic` 3c65d40bca8f215360cd52c01e6df07dba2d930e7ed731be3a5882381e42ec3a,
-  `build-dual` 276d5ebeceb3336f8e24cce6627ee21c9d79d40030b97780c9088dd5ad77f1a8,
-  `build-mid` f2b2ce1e8ae3aa20093ef0039be2903fb8858dd7454a46c9fb8ea25bf152eb0a,
-  `build-spec` 79d8526c5d301d30cf23db88ba583f085c28e7adac7fdb9072200023e341deb8. The measured images came from
+  a970678e290196f155ed88bb059134a926d6987c3427e451867cc901d621f58d,
+  `build-o2` 0d5c0fd5263ba9760b3d1f66e4bedf4ebf34318a207b402a2c7a835ef72c1a94,
+  `build-generic` 01c4e1f803134b50a9e2358b7ea89788f0e01cacb993ba8f6c8ce94b61e72ff8,
+  `build-dual` 765895fae7be6f4b35afa61c64aa9991b8f8c0f0023c548d4fc67c50886f2337,
+  `build-mid` 9a7b5946863ed17bea3b41aa7df5b17066e2a1861f95443d5765d38247aacb66,
+  `build-spec` 5c856fba06b112caec335125f53df7da09a8d1e443b878db0616159c6f959aac. The measured images came from
   our internal working state, which differs from this one by a hook for fault tests (compiled out in these builds),
-  by three local arrays that were zero-initialised after the measurement to silence a compiler warning, and by
-  comments; since ESP-IDF stores the SHA-256 of the whole ELF file (debug information included) in the image, such
+  by three local arrays that were zero-initialised after the measurement to silence a compiler warning, by
+  comments, and by the new check of the middle cache (2026-12-31); since ESP-IDF stores the SHA-256 of the whole ELF
+  file (debug information included) in the image, such
   changes alone change these hashes. The numbers on this page were not measured again with these images. A rebuild
   of one state in a second folder gave the same bytes.
 
