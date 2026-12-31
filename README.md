@@ -89,7 +89,7 @@ int shrincs_sign_caches(/* as shrincs_sign_cached */ ..., const uint8_t top_cach
 /* fault countermeasure: signs twice, returns the signature only if both agree (see below) */
 int shrincs_sign_checked(/* as shrincs_sign_caches */ ...);   /* SHRINCS_ERR_FAULT (-5) if they differ */
 
-/* experiment: middle cache, all 512 trees of the second-highest layer, 8 372 224 bytes (see below) */
+/* experiment: middle cache, all 512 trees of the second-highest layer, 8 388 608 bytes (see below) */
 int shrincs_mid_cache_build(uint8_t *cache, const uint8_t seckey[82], uint32_t first, uint32_t count);
 int shrincs_mid_cache_check(const uint8_t *cache, const uint8_t seckey[82], const uint8_t top_cache[16352],
                             uint32_t first, uint32_t count);
@@ -199,7 +199,7 @@ Counted in SHA-256 compressions, which do not depend on the machine:
 | Stateful sign with the node cache, any of these trees | ≈ 280 to 530 (depends on the grinding counter) |
 | Stateless sign | ≈ 1 707 500 |
 | Stateless sign with the top tree cache | ≈ 1 418 200 (17 % less); building the cache once: ≈ 292 400 |
-| Stateless sign with the top and the middle cache | ≈ 1 127 000 (computed: one tree of 292 352 fewer, about 1 350 more to check the cached tree) |
+| Stateless sign with the top and the middle cache | ≈ 1 126 000 (computed: one tree of 292 352 fewer, 525 more inside signing to fold and MAC-verify the cached tree and reconstructed root) |
 | Verify, stateful / stateless | ≈ 255 to 510 / ≈ 1 400 to 1 750 |
 | Checked sign (`shrincs_sign_checked`) | twice the sign above, plus two SHA-256 of the signature (≤ 92 each) and two hash self-tests (7 each) |
 
@@ -286,24 +286,37 @@ key; `shrincs_sign_caches` then reads the path. The signatures are byte-identica
 
 ## Middle cache (an experiment)
 
-Caching the next layer as well needs all 512 trees of the second-highest layer, 8 372 224 bytes. Unlike the top
-tree cache, this one feeds a value that a one-time key signs: the root of the cached tree is signed by a key of the
-top layer. A wrong cache could therefore make that key sign a wrong value, and together with a correct signature of
-another message that is a reused one-time key. So signing checks the tree it uses before anything is signed with
-the top layer: its nodes against its leaves, and its root against the top layer's one-time public key in the
-(checked) top tree cache, by signing the root and recovering the key (about 1 350 compressions, 2 to 3 ms on the
-ESP32-P4). On failure it returns `SHRINCS_ERR_CACHE` with the output wiped. `shrincs_mid_cache_build` builds trees in
-any parts, `shrincs_mid_cache_check` checks them, `shrincs_set_mid_cache` installs the cache for stateless signing
-with a top tree cache.
+Caching the next layer as well needs all 512 trees of the second-highest layer, 8 388 608 bytes (8.0 MiB: 16 352
+bytes of tree nodes plus a 32-byte domain-separated HMAC-SHA256 tag per tree). Unlike the top tree cache, this one
+feeds a value that a one-time key signs: the root of the cached tree is signed by a key of the top layer. A wrong
+cache could therefore make that key sign a wrong value, and together with a correct signature of another message that
+is a reused one-time key. Because the top tree cache commits only to the top-layer WOTS-TW public keys and not to the
+layer-3 roots, `shrincs_mid_cache_build` computes and folds each tree strictly inside trusted stack RAM (write-only
+to the cache buffer) and appends a 32-byte HMAC-SHA256 tag over `(pk_seed, t, root)` keyed from `sk_seed || pk_seed`.
+Before anything is signed with the top layer, signing checks the cached tree in `mid_tree_ok` (folding its leaves to
+the root and verifying the tag in constant time: 518 compressions inside signing, 519 in standalone
+`shrincs_mid_cache_check` including key context init) and re-verifies the tag directly on the reconstructed layer-3
+root in trusted stack RAM after `xmss_pk_from_sig` (7 compressions, 525 total, closing TOCTOU between check and
+authentication-path reads). On failure it returns `SHRINCS_ERR_CACHE` with `*siglen = 0` and the output wiped.
+`shrincs_mid_cache_build` builds trees in any parts, `shrincs_mid_cache_check` checks them, `shrincs_set_mid_cache`
+installs the cache for stateless signing with a top tree cache. Existing caches serialized in the earlier 16 352-byte
+per-tree layout (8 372 224 bytes total) must be regenerated before use.
 
-- **For:** one layer of five less per stateless signature (about 20 % less time); the nodes are public.
-- **Against:** 8.4 MB to keep, about 197 s to build on the ESP32-P4 with both cores
-  (1.1 s to check all trees), one cache per key. A device needs a place for it (flash or PSRAM) and
-  a check when loading it.
-- **Tests:** `make test` builds and checks the whole cache for one key, signs a vector with it byte-identically,
-  and flips one byte in a leaf and in an inner node of every tree: the check fails, signing is refused and wiped,
-  and after flipping back it works again. On the board (2026-12-13, [details](firmware/esp32p4/README.md#results)):
-  the same, 0 errors.
+- **For:** one layer of five less per stateless signature (earlier format measured about 20 % less time on the ESP32-P4;
+  not yet re-measured on hardware after the MAC format change); the tree nodes are public and authenticated without
+  keeping a persistent trusted root table in internal SRAM.
+- **Against:** 8.0 MiB to keep, one cache per key (earlier implementation took about 197 s to build on the ESP32-P4
+  with both cores; not yet re-measured on hardware after switching to trusted-stack folding). Callers must keep stack,
+  `seckey`, `top_cache`, and `sig` in trusted internal RAM, and validate cache size/format before calling
+  `shrincs_set_mid_cache` (which takes no length parameter).
+- **Tests:** `make test` builds and checks the whole cache for one key, signs its stateless vector byte-identically,
+  mutates all 512 trees together across four cases (flipped leaf, flipped inner node, flipped MAC tag byte, and a
+  forged leaf refolded with public `pk_seed` — checking combined rejection, `SHRINCS_ERR_CACHE` on the stateless vector,
+  output wiping, and recovery once restored), and runs focused regression tests for live signing-time TOCTOU mutation
+  (verifying `SHRINCS_ERR_CACHE`, wiped output, and zero top-layer WOTS calls) and build-time external memory tampering.
+  `make test-residue` covers `shrincs_mid_cache_build`, `shrincs_mid_cache_check`, and `shrincs_sign_caches` with
+  `mid_cache` installed, including residue searches for the derived MAC key. On the board (2026-12-13,
+  [details](firmware/esp32p4/README.md#results)): earlier format measurements had 0 errors.
 
 ## Fault countermeasure (checked signing)
 

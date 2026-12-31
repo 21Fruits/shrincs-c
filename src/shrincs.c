@@ -657,6 +657,8 @@ static void xmss_pk_from_sig(uint8_t out[N], uint32_t kp, const uint8_t *sig, co
 
 /* top: the top tree cache or NULL. The top layer has a single tree (tree index 0), the same for every signature. */
 static int mid_tree_ok(const uint8_t *tc, const kctx *k, uint32_t t, const uint8_t *top);
+static int mid_root_mac_ok(const uint8_t root[N], const kctx *k, uint32_t t,
+                           const uint8_t tag[SHRINCS_MID_TREE_TAG_BYTES]);
 
 /* top: the top tree cache or NULL; mid: the middle cache (shrincs_set_mid_cache) or NULL, used only with top. The
  * root the signature leads to goes to root. 0 if the middle cache's tree fails its check (nothing signed with the
@@ -672,11 +674,15 @@ static int hypertree_sign(uint8_t *sig, uint8_t root[N], const uint8_t msg_in[N]
         if (j == SPHX_LAYER_COUNT - 1) cache = top;
         if (j == SPHX_LAYER_COUNT - 2 && top && mid) {
             cache = mid + SHRINCS_MID_TREE_BYTES * (size_t)tree;
-            /* the next layer's one-time key signs this tree's root: check the tree against the top cache first */
+            /* the next layer's one-time key signs this tree's root: check the cached tree and its MAC first */
             if (!mid_tree_ok(cache, k, (uint32_t)tree, top)) return 0;
         }
         xmss_sign(ls, msg, k, leaf, j, tree, cache);
         xmss_pk_from_sig(msg, leaf, ls, msg, k, j, tree);
+        if (j == SPHX_LAYER_COUNT - 2 && top && mid) {
+            /* bind authentication directly to the reconstructed root in trusted stack RAM before layer j+1 signs it */
+            if (!mid_root_mac_ok(msg, k, (uint32_t)tree, cache + SHRINCS_TOP_CACHE_BYTES)) return 0;
+        }
         leaf = (uint32_t)(tree & ((1u << SPHX_XMSS_HEIGHT) - 1));
         tree >>= SPHX_XMSS_HEIGHT;
     }
@@ -861,13 +867,17 @@ int shrincs_top_cache_check(const uint8_t cache[SHRINCS_TOP_CACHE_BYTES], const 
     return memcmp(root, pubkey + 16, N) == 0;
 }
 
-/* ---- Middle cache (experiment, 2026-12-13): every tree of the second-highest layer, same layout per tree as the top
- * tree cache. Unlike the top tree cache it feeds a value that a one-time key signs (the tree's root, signed by the
- * top layer), so each tree is checked before that: its nodes against its leaves, and its root against the top
- * layer's one-time public key in the (checked) top tree cache, by signing the root and recovering the key. ---- */
-#if SHRINCS_MID_TREE_BYTES != SHRINCS_TOP_CACHE_BYTES || SHRINCS_MID_TREES != (1u << SPHX_XMSS_HEIGHT)
+/* ---- Middle cache (experiment, 2026-12-13): every tree of the second-highest layer, 16352-byte tree layout followed
+ * by a 32-byte domain-separated HMAC-SHA256 tag over (pk_seed, t, root). Unlike the top tree cache, this feeds a
+ * layer-3 root signed by a top-layer one-time WOTS-TW keypair, and top_cache commits only to the top-layer public key
+ * (not to the layer-3 root). shrincs_mid_cache_build therefore computes and folds each tree in trusted stack RAM
+ * (write-only to cache) before tagging its root; signing checks the cached tree in mid_tree_ok and re-verifies the MAC
+ * directly on the reconstructed root in trusted stack RAM after xmss_pk_from_sig before signing with the top layer. ---- */
+#if SHRINCS_MID_TREE_BYTES != (SHRINCS_TOP_CACHE_BYTES + SHRINCS_MID_TREE_TAG_BYTES) || \
+    SHRINCS_MID_TREES != (1u << SPHX_XMSS_HEIGHT)
 #error "middle cache sizes out of sync with shrincs.h"
 #endif
+#define MID_BUILD_HB (SPHX_XMSS_HEIGHT < BATCH_HEIGHT ? SPHX_XMSS_HEIGHT : BATCH_HEIGHT)
 static const uint8_t *mid_cache;
 
 void shrincs_set_mid_cache(const uint8_t *cache)
@@ -875,33 +885,132 @@ void shrincs_set_mid_cache(const uint8_t *cache)
     mid_cache = cache;
 }
 
+static void mid_tree_mac(uint8_t tag[SHRINCS_MID_TREE_TAG_BYTES], const kctx *k, uint32_t t, const uint8_t root[N])
+{
+    static const uint8_t dom_key[] = "SHRINCS-MID-CACHE-KEY-V1";
+    static const uint8_t dom_tag[] = "SHRINCS-MID-CACHE-TAG-V1";
+    uint8_t kmac[32], ipad[64], opad[64], inner[32], tb[4];
+    shr_sha256_ctx c;
+
+    shr_sha256_init(&c);
+    shr_sha256_update(&c, dom_key, sizeof(dom_key) - 1);
+    shr_sha256_update(&c, k->sk_seed, N);
+    shr_sha256_update(&c, k->pk_seed, N);
+    shr_sha256_final(&c, kmac);
+
+    memset(ipad, 0x36, sizeof ipad);
+    memset(opad, 0x5c, sizeof opad);
+    for (size_t i = 0; i < sizeof kmac; i++) {
+        ipad[i] ^= kmac[i];
+        opad[i] ^= kmac[i];
+    }
+
+    be32(tb, t);
+    shr_sha256_init(&c);
+    shr_sha256_update(&c, ipad, sizeof ipad);
+    shr_sha256_update(&c, dom_tag, sizeof(dom_tag) - 1);
+    shr_sha256_update(&c, k->pk_seed, N);
+    shr_sha256_update(&c, tb, sizeof tb);
+    shr_sha256_update(&c, root, N);
+    shr_sha256_final(&c, inner);
+
+    shr_sha256_init(&c);
+    shr_sha256_update(&c, opad, sizeof opad);
+    shr_sha256_update(&c, inner, sizeof inner);
+    shr_sha256_final(&c, tag);
+
+    wipe(&c, sizeof c);
+    wipe(kmac, sizeof kmac);
+    wipe(ipad, sizeof ipad);
+    wipe(opad, sizeof opad);
+    wipe(inner, sizeof inner);
+}
+
+static int mid_root_mac_ok(const uint8_t root[N], const kctx *k, uint32_t t,
+                           const uint8_t tag[SHRINCS_MID_TREE_TAG_BYTES])
+{
+    uint8_t expected[SHRINCS_MID_TREE_TAG_BYTES], diff = 0;
+    mid_tree_mac(expected, k, t, root);
+    for (size_t i = 0; i < sizeof expected; i++)
+        diff |= expected[i] ^ tag[i];
+    wipe(expected, sizeof expected);
+    return diff == 0 && !aborted;
+}
+
 static int mid_tree_ok(const uint8_t *tc, const kctx *k, uint32_t t, const uint8_t *top)
 {
-    uint8_t root[N], ws[WOTS_TW_CHAINS_SIZE], pk[N];
-    int ok = tree_fold(root, tc, NULL, k, SPHX_LAYER_COUNT - 2, t);
-    if (ok) {
-        wots_tw_sign(ws, root, k, SPHX_LAYER_COUNT - 1, 0, t);
-        wots_tw_pk_from_sig(pk, ws, root, k, SPHX_LAYER_COUNT - 1, 0, t);
-        ok = memcmp(pk, top + N * top_slot(0, t), N) == 0;
-        wipe(ws, sizeof ws);
+    uint8_t root[N];
+    (void)top;
+    if (!tree_fold(root, tc, NULL, k, SPHX_LAYER_COUNT - 2, t)) return 0;
+    return mid_root_mac_ok(root, k, t, tc + SHRINCS_TOP_CACHE_BYTES);
+}
+
+/* Computes all leaves and internal nodes of layer-3 tree t strictly inside trusted stack RAM (4 KB per subtree,
+ * matching subtree()'s stack bound), copying levels out to tc without ever reading back from tc, then writes the
+ * keyed MAC tag over the trusted root. */
+static void mid_tree_build_trusted(uint8_t *tc, const kctx *k, uint32_t t)
+{
+    uint8_t top_nodes[N << (SPHX_XMSS_HEIGHT - MID_BUILD_HB)];
+    uint8_t buf[N << MID_BUILD_HB], a[22];
+    uint32_t subtrees = 1u << (SPHX_XMSS_HEIGHT - MID_BUILD_HB);
+
+    for (uint32_t s = 0; s < subtrees && !aborted; s++) {
+        uint32_t first = s << MID_BUILD_HB;
+        leaves_ctx c = { k, buf, t, first, 1u << MID_BUILD_HB, 0, SPHX_LAYER_COUNT - 2, 0 };
+        run_jobs(leaf_job, &c, leaf_jobs(&c));
+        if (aborted) return;
+        memcpy(tc + N * top_slot(0, first), buf, (size_t)N << MID_BUILD_HB);
+        for (unsigned l = 0; l < MID_BUILD_HB; l++) {
+            uint32_t base = first >> l, pairs = 1u << (MID_BUILD_HB - l - 1);
+#ifdef HASH_BATCH
+            (void)a;
+            for (uint32_t i0 = 0; i0 < pairs; i0 += GROUP) {
+                block b[GROUP];
+                uint32_t n = pairs - i0 < GROUP ? pairs - i0 : GROUP;
+                for (uint32_t j = 0; j < n; j++) {
+                    adrs(b[j].b, SPHX_LAYER_COUNT - 2, t, SL_XMSS_TREE, 0, l + 1, (base >> 1) + i0 + j);
+                    memcpy(b[j].b + 22, buf + 2 * N * (i0 + j), 2 * N);
+                    pad_block(b[j].b, 22 + 2 * N);
+                }
+                shr_sha256_many(buf + N * i0, k->mid.h, b[0].b, n);
+            }
+#else
+            for (uint32_t i = 0; i < pairs; i++) {
+                adrs(a, SPHX_LAYER_COUNT - 2, t, SL_XMSS_TREE, 0, l + 1, (base >> 1) + i);
+                thash(buf + N * i, k, a, buf + 2 * N * i, 2 * N);
+            }
+#endif
+            if (l + 1 < SPHX_XMSS_HEIGHT)
+                memcpy(tc + N * top_slot(l + 1, base >> 1), buf, (size_t)N * pairs);
+        }
+        memcpy(top_nodes + N * s, buf, N);
     }
-    return ok && !aborted;
+    if (aborted) return;
+    for (unsigned l = MID_BUILD_HB; l < SPHX_XMSS_HEIGHT; l++) {
+        uint32_t pairs = 1u << (SPHX_XMSS_HEIGHT - l - 1);
+        for (uint32_t i = 0; i < pairs; i++) {
+            adrs(a, SPHX_LAYER_COUNT - 2, t, SL_XMSS_TREE, 0, l + 1, i);
+            thash(top_nodes + N * i, k, a, top_nodes + 2 * N * i, 2 * N);
+        }
+        if (l + 1 < SPHX_XMSS_HEIGHT)
+            memcpy(tc + N * top_slot(l + 1, 0), top_nodes, (size_t)N * pairs);
+    }
+    {
+        uint8_t tag[SHRINCS_MID_TREE_TAG_BYTES];
+        mid_tree_mac(tag, k, t, top_nodes);
+        memcpy(tc + SHRINCS_TOP_CACHE_BYTES, tag, sizeof tag);
+    }
 }
 
 int shrincs_mid_cache_build(uint8_t *cache, const uint8_t seckey[SHRINCS_SECKEY_BYTES], uint32_t first,
                             uint32_t count)
 {
     kctx k;
-    uint8_t root[N];
     if (first > SHRINCS_MID_TREES || count > SHRINCS_MID_TREES - first) return SHRINCS_ERR_ARG;
     aborted = 0;
     kctx_init(&k, seckey + 32, seckey);
-    for (uint32_t t = first; t < first + count && !aborted; t++) {
-        uint8_t *tc = cache + SHRINCS_MID_TREE_BYTES * (size_t)t;
-        leaves_ctx c = { &k, tc + N * top_slot(0, 0), t, 0, 1u << SPHX_XMSS_HEIGHT, 0, SPHX_LAYER_COUNT - 2, 0 };
-        run_jobs(leaf_job, &c, leaf_jobs(&c));
-        tree_fold(root, tc, tc, &k, SPHX_LAYER_COUNT - 2, t);
-    }
+    for (uint32_t t = first; t < first + count && !aborted; t++)
+        mid_tree_build_trusted(cache + SHRINCS_MID_TREE_BYTES * (size_t)t, &k, t);
     wipe(&k, sizeof k);
     if (aborted) { wipe(cache + SHRINCS_MID_TREE_BYTES * (size_t)first, SHRINCS_MID_TREE_BYTES * (size_t)count);
                    return SHRINCS_ERR_ABORT; }
