@@ -260,13 +260,16 @@ rejected, the self-test (now also chains and batches against software) passed; e
 - **Load split** (program `midcache`, median of 5): the worker takes a job only while at least *r* are left.
   *r* = 2 to 5 gave the same times (1.542 s with both caches), 6 took 1.555 s, 8 1.560 s, 12 1.591 s; the default
   is 4.
-- **Middle cache** (program `midcache`, vector `measure-u31-stateless`): building all 512 trees took 196.5 s on two
-  cores, checking them 1.08 s; signing 1.542 s instead of 1.924 s with the top tree cache alone (median of 5, each
+- **Middle cache** (program `midcache`, vector `measure-u31-stateless`): building all 512 trees took 196.4 s on two
+  cores, checking them 0.59 s; signing 1.540 s instead of 1.922 s with the top tree cache alone (median of 5, each
   signature verified and equal to the one without the middle cache). With one byte flipped in a leaf or an inner
   node of every tree, the check failed and signing returned `SHRINCS_ERR_CACHE` with the output wiped; flipped back,
   it signed correctly again.
-  These times, and all others on this page with the middle cache, are from the cache format before 2026-12-31, whose
-  check of the tree root was not effective (main README, *Middle cache*). The current format is not measured yet.
+  These numbers are from 2027-01-01 with the current cache format (0 errors). The format before 2026-12-31, whose
+  check of the tree root was not effective (main README, *Middle cache*), took 196.5 s to build, 1.08 s to check and
+  1.542 s to sign. The table and the load split above and the speculative demonstration below are still from that
+  format; the load split measured again on 2027-01-01 differs by at most 5 ms per value. The run on the board does
+  not include a tree changed and refolded with public values; `make test` covers that case on the PC.
 - Apps (`shrincs_fw.bin`, SHA-256) built from this repository's state: `build`
   a970678e290196f155ed88bb059134a926d6987c3427e451867cc901d621f58d,
   `build-o2` 0d5c0fd5263ba9760b3d1f66e4bedf4ebf34318a207b402a2c7a835ef72c1a94,
@@ -278,8 +281,9 @@ rejected, the self-test (now also chains and batches against software) passed; e
   by three local arrays that were zero-initialised after the measurement to silence a compiler warning, by
   comments, and by the new check of the middle cache (2026-12-31); since ESP-IDF stores the SHA-256 of the whole ELF
   file (debug information included) in the image, such
-  changes alone change these hashes. The numbers on this page were not measured again with these images. A rebuild
-  of one state in a second folder gave the same bytes.
+  changes alone change these hashes. The numbers on this page were not measured with these images; the middle
+  cache run of 2027-01-01 used an image of our internal state with the same cache code. A rebuild of one state in a
+  second folder gave the same bytes.
 
 All results with `-O2` on one core:
 
@@ -455,6 +459,8 @@ signature was byte-identical to the plain one and verified; the device reported 
 | with the top tree cache | 1.920 s | 3.840 / **3.841** / 3.841 s |
 | with the top tree and the middle cache | 1.539 s | 3.079 / **3.079** / 3.080 s |
 
+- Measured again on 2027-01-01 with the current format of the middle cache, 0 errors: 2.305 s plain and 4.610 s
+  checked without caches, 1.922 s and 3.844 s with the top tree cache, 1.540 s and 3.080 s with both.
 - Exactly twice the plain signature, as expected; the hash self-tests before and after do not show.
 - So only the plain signature is under 2 s; checked it takes at least 3.08 s here. Stateful with the node cache,
   checked: about 1.5 ms (2026-12-10, below).

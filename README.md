@@ -304,11 +304,11 @@ authentication-path reads). On failure it returns `SHRINCS_ERR_CACHE` with `*sig
 installs the cache for stateless signing with a top tree cache. Existing caches serialized in the earlier 16 352-byte
 per-tree layout (8 372 224 bytes total) must be regenerated before use.
 
-- **For:** one layer of five less per stateless signature (earlier format measured about 20 % less time on the ESP32-P4;
-  not yet re-measured on hardware after the MAC format change); the tree nodes are public and authenticated without
+- **For:** one layer of five less per stateless signature (measured on the ESP32-P4 with the current format on
+  2027-01-01: 1.54 s instead of 1.92 s, about 20 % less, the same as with the earlier format); the tree nodes are public and authenticated without
   keeping a persistent trusted root table in internal SRAM.
-- **Against:** 8.0 MiB to keep, one cache per key (earlier implementation took about 197 s to build on the ESP32-P4
-  with both cores; not yet re-measured on hardware after switching to trusted-stack folding). Callers must keep stack,
+- **Against:** 8.0 MiB to keep, one cache per key (196 s to build on the ESP32-P4 with both cores, 0.59 s to
+  check; 2027-01-01). Callers must keep stack,
   `seckey`, `top_cache`, and `sig` in trusted internal RAM, and validate cache size/format before calling
   `shrincs_set_mid_cache` (which takes no length parameter).
 - **Limit:** the tag shows that a tree is the one that was built, not that it was built correctly. A computation fault
@@ -323,8 +323,9 @@ per-tree layout (8 372 224 bytes total) must be regenerated before use.
   output wiping, and recovery once restored), and runs focused regression tests for live signing-time TOCTOU mutation
   (verifying `SHRINCS_ERR_CACHE`, wiped output, and zero top-layer WOTS calls) and build-time external memory tampering.
   `make test-residue` covers `shrincs_mid_cache_build`, `shrincs_mid_cache_check`, and `shrincs_sign_caches` with
-  `mid_cache` installed, including residue searches for the derived MAC key. On the board (2026-12-13,
-  [details](firmware/esp32p4/README.md#results)): earlier format measurements had 0 errors.
+  `mid_cache` installed, including residue searches for the derived MAC key. On the board (2027-01-01,
+  [details](firmware/esp32p4/README.md#results)): 0 errors with the current format; that run flips a leaf and an
+  inner node in every tree, the other cases above run on the PC only.
 
 ## Fault countermeasure (checked signing)
 
